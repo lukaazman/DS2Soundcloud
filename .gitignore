@@ -1,0 +1,60 @@
+# build artifacts
+*.obj
+*.asi
+*.exe
+*.lib
+*.exp
+*.pdb
+*.idb
+*.ilk
+release_bundle/
+
+# vendored ffmpeg dev package - fetched by vendor/ffmpeg/fetch.bat, not
+# committed. README.md/fetch.bat/LICENSE.txt in that folder ARE tracked.
+vendor/ffmpeg/include/
+vendor/ffmpeg/lib/
+vendor/ffmpeg/bin/
+vendor/ffmpeg/_dl.zip
+vendor/ffmpeg/_fetch_tmp/
+
+# logs
+*.log
+ds2_musicplayer.*.log
+
+# user-specific test data
+albumjacket/
+sd_music/
+
+# editor
+.vscode/
+.vs/
+*.swp
+*~
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# binja / debug artifacts
+DS2.exe.bndb
+ds2_jacket_dump/
+*.dds
+*.bin
+
+# private session memory (personal notes, not for the repo)
+memory.md
+
+# claude artifacts
+.claude/
+# .superpowers
+.superpowers/
+
+# build output
+out/
+obj/
+bin/
+_ual/
+.superpowers/
+*.obj
+*.asi

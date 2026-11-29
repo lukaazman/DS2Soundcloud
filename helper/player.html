@@ -1,0 +1,77 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>DS2 SoundCloud Walkman</title></head>
+<body>
+<iframe id="w" allow="autoplay" style="width:100%;height:166px;border:0"></iframe>
+<script src="https://w.soundcloud.com/player/api.js"></script>
+<script>/*SCJS*/</script>
+<script>
+(function () {
+  var iframe = document.getElementById('w');
+  var urls = [], lists = [], current = -1, vol = 100, loading = false, pendingPlay = null, bound = false;
+  var post = function (o) { window.chrome.webview.postMessage(JSON.stringify(o)); };
+  SCW.debug = function (msg) { post({ ev: 'debug', msg: msg }); };
+
+  function bindEvents() {
+    if (bound) return; bound = true;
+    var E = SC.Widget.Events, w = SCW.widget, last = -1;
+    w.bind(E.PLAY, function () { if (!SCW.resolving) post({ ev: 'play' }); });
+    w.bind(E.PAUSE, function () { if (!SCW.resolving) post({ ev: 'pause' }); });
+    w.bind(E.FINISH, function () { post({ ev: 'finish' }); });
+    w.bind(E.ERROR, function () { post({ ev: 'error', msg: 'widget error' }); });
+    w.bind(E.PLAY_PROGRESS, function (p) {
+      var pos = Math.round(p.currentPosition);
+      if (pos - last >= 1000 || pos < last) { last = pos; post({ ev: 'progress', pos: pos }); }
+    });
+  }
+
+  function loadInto(p, cb) {
+    current = p;
+    SCW.load(iframe, urls[p], function (ok) { if (SCW.widget) bindEvents(); cb(ok); });
+  }
+
+  // resolve every playlist in order, then report one flat track list
+  function resolveFrom(p) {
+    if (p >= urls.length) {
+      loading = false;
+      var flat = [];
+      // key order matters: the mod's parser expects p, title, user, duration
+      lists.forEach(function (l, i) { l.forEach(function (t) { flat.push({ p: i, title: t.title, user: t.user, duration: t.duration }); }); });
+      if (SCW.widget) SCW.widget.setVolume(vol);
+      post({ ev: 'tracks', tracks: flat });
+      if (pendingPlay) { var q = pendingPlay; pendingPlay = null; play(q.p, q.index); }
+      return;
+    }
+    loadInto(p, function (ok) {
+      if (!ok) { lists[p] = []; post({ ev: 'error', msg: 'could not load playlist ' + p }); resolveFrom(p + 1); return; }
+      SCW.resolveAll(function (tracks) { lists[p] = tracks; resolveFrom(p + 1); });
+    });
+  }
+
+  var paused = false; // the game paused or switched to its own music: no delayed play may start
+  function play(p, i) {
+    paused = false;
+    SCW.debug('play p=' + p + ' i=' + i + ' current=' + current + ' loading=' + loading);
+    if (loading) { pendingPlay = { p: p, index: i }; return; }
+    var go = function () { if (paused) return; SCW.widget.setVolume(vol); SCW.widget.skip(i); SCW.widget.play(); };
+    if (current !== p) loadInto(p, function (ok) { if (ok) setTimeout(go, 200); });
+    else go();
+  }
+
+  window.chrome.webview.addEventListener('message', function (e) {
+    var m = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+    var w = SCW.widget;
+    switch (m.cmd) {
+      case 'load': urls = m.urls || (m.url ? [m.url] : []); lists = []; loading = true; resolveFrom(0); break;
+      case 'play': play(m.p | 0, m.index | 0); break;
+      case 'resume': paused = false; if (w && !loading) w.play(); break;
+      case 'pause': paused = true; pendingPlay = null; if (w && !loading) w.pause(); break;
+      case 'sync': // follow the game's voice position when the widget drifts more than 2 s
+        if (w && !loading) w.getPosition(function (pos) { if (Math.abs(pos - m.pos) > 2000) w.seekTo(m.pos); });
+        break;
+      case 'volume': vol = Math.max(0, Math.min(100, m.value | 0)); if (w && !SCW.resolving) w.setVolume(vol); break;
+    }
+  });
+  post({ ev: 'hello' });
+})();
+</script>
+</body></html>
