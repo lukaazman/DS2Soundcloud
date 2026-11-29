@@ -11,14 +11,12 @@ using Microsoft.Web.WebView2.WinForms;
 class PlayerForm : Form
 {
     readonly WebView2 _wv = new WebView2 { Dock = DockStyle.Fill };
-    readonly string _selftest;
     Task<string[]> _titles;
     bool _pageReady;
     readonly Queue<string> _queue = new Queue<string>();
 
-    public PlayerForm(string selftest)
+    public PlayerForm()
     {
-        _selftest = selftest;
         Text = "DS2 SoundCloud Walkman";
         Controls.Add(_wv);
         FormBorderStyle = FormBorderStyle.None;
@@ -32,15 +30,14 @@ class PlayerForm : Form
         t.Tick += (s, e) =>
         {
             if (_gain < 0) return;
-            SessionVolume.Debug = _sessions <= 0 && _debugTicks++ < 6;
             int n = SessionVolume.Apply(_gain);
             if (n != _sessions) { _sessions = n; Program.Log("gain " + _gain + " -> " + n + " session(s)"); }
         };
         t.Start();
     }
 
-    float _gain = -1; // -1 = no gain from the mod yet (selftest), leave the mixer alone
-    int _sessions = -1, _debugTicks;
+    float _gain = -1; // -1 = no gain from the mod yet: leave the mixer alone
+    int _sessions = -1;
 
     protected override bool ShowWithoutActivation => true;
 
@@ -109,25 +106,10 @@ class PlayerForm : Form
         if (json == null) return;
         bool progress = json.Contains("\"ev\":\"progress\"");
         if (!progress) Program.Log("page> " + (json.Length > 150 ? json.Substring(0, 150) : json));
-        if (json.Contains("\"ev\":\"hello\""))
-        {
-            FlushQueue();
-            if (_selftest != null)
-                FromMod("{\"cmd\":\"load\",\"urls\":[" + string.Join(",", _selftest.Split('|').Select(Sc.Quote)) + "]}");
-        }
+        if (json.Contains("\"ev\":\"hello\"")) FlushQueue();
         if (json.Contains("\"ev\":\"tracks\""))
-        {
             json = Sc.WithPlaylists(json, _titles != null ? await _titles : new string[0]);
-            if (_selftest != null)
-            {
-                Program.Log("tracks> " + json);
-                SendToPage("{\"cmd\":\"play\",\"p\":0,\"index\":0}");
-                var t = new Timer { Interval = 30000 };
-                t.Tick += (s, e) => Application.Exit();
-                t.Start();
-            }
-        }
-        if (_selftest == null) Program.ToMod(json);
+        Program.ToMod(json);
     }
 
     // commands that arrive before the page has said hello are queued, not dropped

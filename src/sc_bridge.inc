@@ -22,8 +22,7 @@ static std::atomic<bool> g_scConnected{false};
 static std::atomic<bool> g_scPlaying{false};     // helper told to play and not yet paused
 static std::atomic<int>  g_scCurrentIndex{-1};
 static std::atomic<int>  g_scCurrentPlaylist{-1};
-static std::atomic<int>  g_scHelperPos{-1};
-static bool g_scRtpcLog = false;                 // sd_music\.rtpc_log: diagnostic logging      // last widget position reported by the helper (ms)
+static std::atomic<int>  g_scHelperPos{-1};      // last widget position reported by the helper (ms)
 static std::atomic<bool> g_scFetchDone{false};
 static std::vector<std::string> g_scUrls;
 static std::vector<std::string> g_scPlaylistTitles; // index = playlist p
@@ -35,14 +34,14 @@ static const uint32_t SC_MASTER_VOLUME_RTPC = 3284068560u;  // set at load with 
 // (user report), so both use sqrt: 50 = -3 dB, 17 = -7.7 dB. Base set so Master 17 / Walkman 100 gives ~0.016,
 // the level heard as closest to the OG tracks.
 static const double SC_BASE_GAIN = 0.04;
-static const uint32_t SC_WALKMAN_VOLUME_RTPC = 4110171568u; // found with sd_music\.rtpc_log
+static const uint32_t SC_WALKMAN_VOLUME_RTPC = 4110171568u; // Walkman volume slider, 0-100
 
 // p = playlist index, index = position inside that playlist (widget skip() index)
 struct ScMeta { int p = 0; int index = 0; std::string title, user; double durationMs = 0; };
 static std::vector<ScMeta> g_scMeta;
 static std::mutex g_scMetaMx;
-static void ScWriteStatus(const std::vector<std::string>& titles, const std::vector<ScMeta>& meta);
-static void ScWriteStatusLine(const char* msg);
+static void ScWriteStatus(const std::string& text);
+static std::string ScStatusText(const std::vector<std::string>& titles, const std::vector<ScMeta>& meta);
 static std::vector<ScMeta> g_scFresh; // list reported after injection (playlist changed since the cache)
 
 // ---- tiny JSON string helpers (only what the helper protocol needs) ----
@@ -304,7 +303,7 @@ static void ScEventLoop() {
                 auto v = ScParseTracksEvent(line);
                 auto titles = ScParsePlaylistTitles(line);
                 Log("[SC] helper reported %zu tracks in %zu playlist(s)\n", v.size(), titles.size());
-                ScWriteStatus(titles, v);
+                ScWriteStatus(ScStatusText(titles, v));
                 if (!v.empty()) {
                     std::lock_guard<std::mutex> lk(g_scMetaMx);
                     bool first = g_scMeta.empty();
@@ -317,7 +316,7 @@ static void ScEventLoop() {
             } else if (line.find("\"ev\":\"error\"") != std::string::npos) {
                 Log("[SC] helper error: %s\n", line.c_str());
                 if (line.find("webview2") != std::string::npos)
-                    ScWriteStatusLine("SoundCloud cannot play: Microsoft Edge WebView2 Runtime is missing. Get it from https://go.microsoft.com/fwlink/p/?LinkId=2124703");
+                    ScWriteStatus("SoundCloud cannot play: Microsoft Edge WebView2 Runtime is missing. Get it from https://go.microsoft.com/fwlink/p/?LinkId=2124703");
                 g_scFetchDone = true;
             } else if (line.find("\"ev\":\"progress\"") != std::string::npos) {
                 size_t at = ScFindKey(line, "pos", 0);
@@ -338,7 +337,7 @@ static bool ScLaunchAndConnect() {
     snprintf(exe, MAX_PATH, "%s\\Ds2ScHelper\\DS2SoundCloud.exe", g_gameDir);
     if (GetFileAttributesA(exe) == INVALID_FILE_ATTRIBUTES) {
         Log("[SC] helper not found: %s\n", exe);
-        ScWriteStatusLine("SoundCloud cannot play: the Ds2ScHelper folder is missing next to DS2.exe. Unzip the mod again.");
+        ScWriteStatus("SoundCloud cannot play: the Ds2ScHelper folder is missing next to DS2.exe. Unzip the mod again.");
         g_scFetchDone = true;
         return false;
     }
@@ -348,7 +347,7 @@ static bool ScLaunchAndConnect() {
     STARTUPINFOW si = { sizeof(si) }; PROCESS_INFORMATION pi = {};
     if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         Log("[SC] CreateProcess failed: %lu\n", GetLastError());
-        ScWriteStatusLine("SoundCloud cannot play: Ds2ScHelper\\DS2SoundCloud.exe did not start. An antivirus may be blocking it.");
+        ScWriteStatus("SoundCloud cannot play: Ds2ScHelper\\DS2SoundCloud.exe did not start. An antivirus may be blocking it.");
         g_scFetchDone = true;
         return false;
     }
@@ -360,7 +359,7 @@ static bool ScLaunchAndConnect() {
     }
     if (g_scPipe == INVALID_HANDLE_VALUE) {
         Log("[SC] could not connect to helper pipe\n");
-        ScWriteStatusLine("SoundCloud cannot play: the helper did not answer. Restart the game.");
+        ScWriteStatus("SoundCloud cannot play: the helper did not answer. Restart the game.");
         g_scFetchDone = true;
         return false;
     }
@@ -445,8 +444,6 @@ static void ScStartMonitor(uint32_t (*getPlayingId)(), int (*getPosMs)(uint32_t 
             uint32_t pid = s_pid();
             int ms = -1;
             bool alive = pid != 0 && s_pos(pid, &ms) == 1;
-            if (g_scRtpcLog && tick % 10 == 0) Log("[SC] monitor pid=%u alive=%d ms=%d\n", pid, (int)alive, ms);
-            if (g_scRtpcLog) tick++;
             if (!alive) { stalled = 0; last = -1; ScPause(); continue; }
             if (ms != last) {
                 stalled = 0; last = ms; ScResume();
@@ -493,74 +490,32 @@ static std::string ScStatusText(const std::vector<std::string>& titles, const st
     return out;
 }
 
-static void ScWriteStatusLine(const char* msg) {
+static void ScWriteStatus(const std::string& text) {
     char path[MAX_PATH];
     snprintf(path, MAX_PATH, "%s\\sd_music\\soundcloud_status.txt", g_gameDir);
     FILE* f = fopen(path, "wb");
     if (!f) return;
     SYSTEMTIME t; GetLocalTime(&t);
-    fprintf(f, "Checked %04d-%02d-%02d %02d:%02d.\n\n%s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, msg);
+    fprintf(f, "Checked %04d-%02d-%02d %02d:%02d. After editing soundcloud.txt, restart the game.\n\n%s\n",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, text.c_str());
     fclose(f);
 }
 
-static void ScWriteStatus(const std::vector<std::string>& titles, const std::vector<ScMeta>& meta) {
-    char path[MAX_PATH];
-    snprintf(path, MAX_PATH, "%s\\sd_music\\soundcloud_status.txt", g_gameDir);
-    FILE* f = fopen(path, "wb");
-    if (!f) return;
-    SYSTEMTIME t; GetLocalTime(&t);
-    fprintf(f, "Checked %04d-%02d-%02d %02d:%02d. After editing soundcloud.txt, restart the game.\n\n%s",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, ScStatusText(titles, meta).c_str());
-    fclose(f);
-}
-
-// ---- Wwise RTPC / volume hooks ----
-// Diagnostic (sd_music\.rtpc_log present): log every RTPC change, to find the Walkman volume RTPC.
-typedef int32_t (__cdecl* ScSetRtpcFn)(uint32_t id, float value, uint64_t objOrPlayingId, int32_t ms, int32_t curve, bool bypass);
-typedef int32_t (__cdecl* ScSetRtpcByPidFn)(uint32_t id, float value, uint32_t playingId, int32_t ms, int32_t curve, bool bypass);
-typedef int32_t (__cdecl* ScSetOutputVolumeFn)(uint64_t device, float volume);
+// The Walkman volume slider and Options > Master Volume are global RTPCs set through SetRTPCValue.
+typedef int32_t (__cdecl* ScSetRtpcFn)(uint32_t id, float value, uint64_t obj, int32_t ms, int32_t curve, bool bypass);
 static ScSetRtpcFn g_scOrigSetRtpc = nullptr;
-static ScSetRtpcByPidFn g_scOrigSetRtpcByPid = nullptr;
-static ScSetOutputVolumeFn g_scOrigSetOutputVolume = nullptr;
 
-static void ScOnRtpc(const char* kind, uint32_t id, float v, uint64_t target) {
-    if (strcmp(kind, "rtpc") == 0 && (id == SC_WALKMAN_VOLUME_RTPC || id == SC_MASTER_VOLUME_RTPC)) {
+static int32_t __cdecl ScHookSetRtpc(uint32_t id, float v, uint64_t obj, int32_t ms, int32_t curve, bool bypass) {
+    if (id == SC_WALKMAN_VOLUME_RTPC || id == SC_MASTER_VOLUME_RTPC) {
         (id == SC_WALKMAN_VOLUME_RTPC ? g_scGameVolume : g_scMasterVolume) = v;
         if (g_scConnected) ScSendGain();
     }
-    if (!g_scRtpcLog) return;
-    static std::mutex mx; static std::unordered_map<uint32_t, float> last;
-    std::lock_guard<std::mutex> lk(mx);
-    auto it = last.find(id);
-    if (it != last.end() && fabsf(it->second - v) < 0.0005f) return;
-    last[id] = v;
-    Log("[SC] %s id=%u value=%.4f target=%llu\n", kind, id, v, (unsigned long long)target);
-}
-static int32_t __cdecl ScHookSetRtpc(uint32_t id, float v, uint64_t obj, int32_t ms, int32_t curve, bool bypass) {
-    ScOnRtpc("rtpc", id, v, obj);
     return g_scOrigSetRtpc(id, v, obj, ms, curve, bypass);
-}
-static int32_t __cdecl ScHookSetRtpcByPid(uint32_t id, float v, uint32_t pid, int32_t ms, int32_t curve, bool bypass) {
-    ScOnRtpc("rtpc-pid", id, v, pid);
-    return g_scOrigSetRtpcByPid(id, v, pid, ms, curve, bypass);
-}
-static int32_t __cdecl ScHookSetOutputVolume(uint64_t device, float volume) {
-    ScOnRtpc("output-volume", 0, volume, device);
-    return g_scOrigSetOutputVolume(device, volume);
 }
 
 static void ScInstallHooks(HMODULE exe) {
-    char flag[MAX_PATH]; snprintf(flag, MAX_PATH, "%s\\sd_music\\.rtpc_log", g_gameDir);
-    g_scRtpcLog = GetFileAttributesA(flag) != INVALID_FILE_ATTRIBUTES;
-    // always: the Walkman volume slider is a global RTPC set through SetRTPCValue
     if (void* a = (void*)GetProcAddress(exe, "?SetRTPCValue@SoundEngine@AK@@YA?AW4AKRESULT@@IM_KHW4AkCurveInterpolation@@_N@Z"))
         g_scOrigSetRtpc = (ScSetRtpcFn)InstallHookMH(a, (void*)ScHookSetRtpc, "SetRTPCValue");
-    if (!g_scRtpcLog) return;
-    if (void* a = (void*)GetProcAddress(exe, "?SetRTPCValueByPlayingID@SoundEngine@AK@@YA?AW4AKRESULT@@IMIHW4AkCurveInterpolation@@_N@Z"))
-        g_scOrigSetRtpcByPid = (ScSetRtpcByPidFn)InstallHookMH(a, (void*)ScHookSetRtpcByPid, "SetRTPCValueByPlayingID");
-    if (void* a = (void*)GetProcAddress(exe, "?SetOutputVolume@SoundEngine@AK@@YA?AW4AKRESULT@@_KM@Z"))
-        g_scOrigSetOutputVolume = (ScSetOutputVolumeFn)InstallHookMH(a, (void*)ScHookSetOutputVolume, "SetOutputVolume");
-    Log("[SC] rtpc log on\n");
 }
 
 // Music-engine position of a playing ID (AK::MusicEngine::GetPlayingSegmentInfo). 1 = AK_Success.

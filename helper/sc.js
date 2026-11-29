@@ -16,7 +16,6 @@ window.SCW = (function () {
     var finish = function (ok) {
       if (done) return;
       done = true; clearTimeout(timer);
-      if (api.debug) api.debug('load ' + (ok ? 'ok' : 'timeout') + ' ' + url);
       cb(ok);
     };
     timer = setTimeout(function () { finish(false); }, timeoutMs || 15000);

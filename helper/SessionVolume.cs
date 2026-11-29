@@ -62,7 +62,6 @@ static class SessionVolume
         return false;
     }
 
-    public static bool Debug;
     public static uint BrowserPid; // this helper's WebView2 browser process (set by PlayerForm)
     static readonly string SelfName = Process.GetCurrentProcess().ProcessName + ".exe";
 
@@ -89,7 +88,6 @@ static class SessionVolume
                 {
                     sessions.GetSession(i, out var s);
                     ((IAudioSessionControl2)s).GetProcessId(out uint pid);
-                    if (Debug) Program.Log($"session dev{d} pid {pid} parent {(parents.TryGetValue(pid, out var pp) ? pp : 0)} self {self} ours {IsOurs(pid, parents, self)} map {parents.Count}");
                     if (!IsOurs(pid, parents, self)) continue;
                     var ctx = Guid.Empty;
                     ((ISimpleAudioVolume)s).SetMasterVolume(volume, ref ctx);

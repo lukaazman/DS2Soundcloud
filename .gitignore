@@ -58,3 +58,6 @@ _ual/
 .superpowers/
 *.obj
 *.asi
+
+# local-only: notes, research, dev tools
+local/

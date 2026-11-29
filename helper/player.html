@@ -9,7 +9,6 @@
   var iframe = document.getElementById('w');
   var urls = [], lists = [], current = -1, vol = 100, loading = false, pendingPlay = null, bound = false;
   var post = function (o) { window.chrome.webview.postMessage(JSON.stringify(o)); };
-  SCW.debug = function (msg) { post({ ev: 'debug', msg: msg }); };
 
   function bindEvents() {
     if (bound) return; bound = true;
@@ -50,7 +49,6 @@
   var paused = false; // the game paused or switched to its own music: no delayed play may start
   function play(p, i) {
     paused = false;
-    SCW.debug('play p=' + p + ' i=' + i + ' current=' + current + ' loading=' + loading);
     if (loading) { pendingPlay = { p: p, index: i }; return; }
     var go = function () { if (paused) return; SCW.widget.setVolume(vol); SCW.widget.skip(i); SCW.widget.play(); };
     if (current !== p) loadInto(p, function (ok) { if (ok) setTimeout(go, 200); });

@@ -8,11 +8,10 @@ using System.Windows.Forms;
 // DS2SoundCloud.exe
 //   (no args)         SoundCloud sign-in window (only needed for Go+ tracks)
 //   --pipe <name>     game mode: hidden player driven by the mod over a named pipe
-//   --selftest <urls> hidden player, no pipe: load urls (separated by |), play p0/0, log to helper.log, exit after ~30 s
 //   --selfcheck       offline assertions, prints SELFCHECK OK
 // Pipe protocol: one JSON object per line, UTF-8.
 //   mod -> helper: load {urls}, play {p,index}, resume, pause, gain {value 0-1}, sync {pos}
-//   helper -> mod: tracks {playlists,tracks}, play, pause, finish, progress {pos}, error {msg}, debug {msg}
+//   helper -> mod: tracks {playlists,tracks}, play, pause, finish, progress {pos}, error {msg}
 static class Program
 {
     public static string InitError; // WebView2 failure, reported when the mod connects
@@ -29,22 +28,21 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
-        string pipe = null, selftest = null;
+        string pipe = null;
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--selfcheck") return SelfCheck.Run();
             if (args[i] == "--pipe" && i + 1 < args.Length) pipe = args[++i];
-            else if (args[i] == "--selftest" && i + 1 < args.Length) selftest = args[++i];
         }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        if (pipe == null && selftest == null)
+        if (pipe == null)
         {
             Application.Run(new SignInForm());
             return 0;
         }
-        _player = new PlayerForm(selftest);
-        if (pipe != null) new Thread(() => PipeServer(pipe)) { IsBackground = true }.Start();
+        _player = new PlayerForm();
+        new Thread(() => PipeServer(pipe)) { IsBackground = true }.Start();
         Application.Run(_player);
         return 0;
     }
