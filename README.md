@@ -11,7 +11,10 @@ Based on [plyrthn's SD Card mod](https://github.com/plyrthn/ds2_sd_card_music_pl
 - Internet connection while you play
 - [.NET Framework 4.8](https://dotnet.microsoft.com/download/dotnet-framework/net48) and the [WebView2 Runtime](https://go.microsoft.com/fwlink/p/?LinkId=2124703). Windows 11 and current Windows 10 already have both.
 
-No other mods are needed. The zip includes [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) as `version.dll`. Do not install the original SD Card mod alongside this one: it uses the same `ds2_musicplayer.asi`, so this mod replaces it. If another mod already provides `version.dll`, keep that file.
+No other mods are needed. The zip already contains both mods this one depends on:
+
+- [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader), as `version.dll`. If another mod already provides `version.dll`, keep that file.
+- plyrthn's [SD Card mod](https://github.com/plyrthn/ds2_sd_card_music_player). This mod is a fork of it and ships as the same `ds2_musicplayer.asi`, so the original would be overwritten. Do not install it separately.
 
 ## Install
 
