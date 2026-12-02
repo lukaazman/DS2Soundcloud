@@ -370,7 +370,7 @@ static bool ScLaunchAndConnect() {
     snprintf(exe, MAX_PATH, "%s\\Ds2ScHelper\\DS2SoundCloud.exe", g_gameDir);
     if (GetFileAttributesA(exe) == INVALID_FILE_ATTRIBUTES) {
         Log("[SC] helper not found: %s\n", exe);
-        ScWriteStatus("SoundCloud cannot play: the Ds2ScHelper folder is missing next to DS2.exe. Install the SoundCloud helper file or the full package.");
+        ScWriteStatus("SoundCloud cannot play: the Ds2ScHelper folder is missing next to DS2.exe. Reinstall the mod.");
         g_scFetchDone = true;
         return false;
     }

@@ -928,14 +928,14 @@ static void ScanMusicFolder() {
 // vendor/ffmpeg/README.md for the pinned build this links against.
 // ============================================================
 
-// FFmpeg ships only in the full package. Its DLLs are delay-loaded (build.bat), so without them the mod
+// FFmpeg DLLs are delay-loaded (build.bat), so if they are missing the mod
 // still runs: wav/mp3/flac/ogg decode natively, m4a/opus/aac and tags need FFmpeg.
 static bool FfmpegAvailable() {
     static int ok = -1;
     if (ok < 0) {
         ok = LoadLibraryA("avutil-61.dll") && LoadLibraryA("swresample-7.dll") &&
              LoadLibraryA("avcodec-63.dll") && LoadLibraryA("avformat-63.dll");
-        if (!ok) Log("[MUSICMOD] FFmpeg DLLs not found: m4a/opus/aac files and tags need the full package\n");
+        if (!ok) Log("[MUSICMOD] FFmpeg DLLs not found: m4a/opus/aac files and tags are off\n");
     }
     return ok == 1;
 }
