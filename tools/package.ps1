@@ -1,7 +1,6 @@
-# Builds the mod and helper and writes two release zips (GitHub Releases and Nexus), both laid out
-# relative to the game folder so they unzip or deploy (Vortex) straight next to DS2.exe:
-#   Main - everything the mod needs: mod, ASI loader, SoundCloud helper, FFmpeg, license notices.
-#   Full - Main plus the readme and changelog.
+# Builds the mod and helper and writes the release zip (GitHub Releases and Nexus): mod, ASI loader,
+# SoundCloud helper, FFmpeg and license notices, laid out relative to the game folder so it unzips or
+# deploys (Vortex) straight next to DS2.exe. The readme and changelog stay on GitHub and the Nexus page.
 param([string]$Version = '1.0.0')
 $ErrorActionPreference = 'Stop'
 [AppContext]::SetSwitch('Switch.System.IO.Compression.ZipFile.UseBackslash', $false)  # else Windows PowerShell 5.1 zips use backslashes, which Vortex and some unzippers misread
@@ -33,13 +32,5 @@ foreach ($f in 'DS2SoundCloud.exe', 'Microsoft.Web.WebView2.Core.dll', 'Microsof
   Copy-Item "$root\out\helper\$f" "$out\main\Ds2ScHelper\"
 }
 
-Copy-Item "$out\main\*" "$out\full\" -Recurse
-# the user guide without the developer-only Build section
-$readme = (Get-Content "$root\README.md" -Raw) -replace '(?s)## Build\r?\n.*?(?=## )', ''
-Set-Content "$out\full\DS2SoundCloud-README.txt" $readme -Encoding UTF8
-Copy-Item "$root\CHANGELOG.md" "$out\full\DS2SoundCloud-CHANGELOG.txt"
-
-foreach ($p in @{ main = ''; full = '-Full' }.GetEnumerator()) {
-  [IO.Compression.ZipFile]::CreateFromDirectory("$out\$($p.Key)", "$out\DS2-SoundCloud-Walkman$($p.Value)-$Version.zip", 'Optimal', $false)
-}
+[IO.Compression.ZipFile]::CreateFromDirectory("$out\main", "$out\DS2-SoundCloud-Walkman-$Version.zip", 'Optimal', $false)
 Get-ChildItem "$out\*.zip" | ForEach-Object { '{0}  {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }

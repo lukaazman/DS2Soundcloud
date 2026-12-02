@@ -18,12 +18,7 @@ No other mods are needed. The mod already contains both mods it depends on:
 
 ## Files
 
-| File | Contents |
-|---|---|
-| Main | the mod, the SoundCloud helper, the ASI loader and FFmpeg: everything needed to play |
-| Full (optional) | Main plus this readme and the changelog |
-
-Install one of them. Both zips are laid out like the game folder, so Vortex and manual installs put the files next to `DS2.exe`.
+One zip with everything needed to play: the mod, the SoundCloud helper, the ASI loader and FFmpeg. It is laid out like the game folder, so Vortex and manual installs put the files next to `DS2.exe`.
 
 ## Install
 
@@ -59,15 +54,16 @@ Signed out, Go+ tracks play as 30 second previews. Run `Ds2ScHelper\DS2SoundClou
 
 - No SoundCloud tracks: read `sd_music\soundcloud_status.txt`. Check that `Ds2ScHelper` sits next to `DS2.exe`.
 - Tracks show but stay silent: look for `[SC]` lines in `ds2_musicplayer.DS2.log` (game folder) and in `Ds2ScHelper\helper.log`.
+- "Windows protected your PC" when you start `DS2SoundCloud.exe` yourself: the files are not code-signed, so SmartScreen does not know the publisher. Click More info > Run anyway. The source code is on [GitHub](https://github.com/lukaazman/DS2Soundcloud), and the release zip is built from it by GitHub Actions.
 
 ## Uninstall
 
-Remove the mod in Vortex, or delete `version.dll`, `ds2_musicplayer.asi`, `DS2SoundCloud-*.txt`, `Ds2ScHelper\`, `avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll` and `swresample-7.dll`. `sd_music\` holds your files and settings.
+Remove the mod in Vortex, or delete `version.dll`, `ds2_musicplayer.asi`, `DS2SoundCloud-LICENSES.txt`, `Ds2ScHelper\`, `avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll` and `swresample-7.dll`. `sd_music\` holds your files and settings.
 
 ## Build
 
-Needs Visual Studio Build Tools (C++) and the .NET SDK. `tools\package.ps1` builds the mod and helper and writes the Main and Full zips to `out\release\`. `tests\run_tests.bat` runs the unit tests. Pushing a `v*` tag publishes the zips as a GitHub release; upload the same zips to Nexus (Main as the main file, Full as optional).
+Needs Visual Studio Build Tools (C++) and the .NET SDK. `tools\package.ps1` builds the mod and helper and writes the release zip to `out\release\`. `tests\run_tests.bat` runs the unit tests. Pushing a `v*` tag publishes the zip as a GitHub release; upload the same zip to Nexus as the main file.
 
 ## Credits and license
 
-[plyrthn](https://github.com/plyrthn/ds2_sd_card_music_player) (SD Card mod), [ShadelessFox](https://github.com/ShadelessFox/odradek) (Odradek, which that mod builds on), [ThirteenAG](https://github.com/ThirteenAG/Ultimate-ASI-Loader) (Ultimate ASI Loader), FFmpeg (LGPL). MIT licensed, see `LICENSE`; the zips carry all notices in `DS2SoundCloud-LICENSES.txt`. SoundCloud content is for personal listening under SoundCloud's terms.
+[plyrthn](https://github.com/plyrthn/ds2_sd_card_music_player) (SD Card mod), [ShadelessFox](https://github.com/ShadelessFox/odradek) (Odradek, which that mod builds on), [ThirteenAG](https://github.com/ThirteenAG/Ultimate-ASI-Loader) (Ultimate ASI Loader), FFmpeg (LGPL). MIT licensed, see `LICENSE`; the zip carries all notices in `DS2SoundCloud-LICENSES.txt`. SoundCloud content is for personal listening under SoundCloud's terms.
