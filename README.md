@@ -20,10 +20,10 @@ No other mods are needed. The mod already contains both mods it depends on:
 
 | File | Size | Contents |
 |---|---|---|
-| Main | 50 MB | the mod, the SoundCloud helper, the ASI loader and the standard FFmpeg build |
-| Lite (optional) | 3 MB | the same, with an audio-only FFmpeg build (`tools/ffmpeg-lite.sh`) |
+| Main | 3 MB | the mod, the SoundCloud helper, the ASI loader and an audio-only FFmpeg build (`tools/ffmpeg-lite.sh`) |
+| Full (optional) | 50 MB | the same, with the standard FFmpeg build |
 
-Install one of them. Both have every feature and play the same files (`wav`, `mp3`, `flac`, `ogg`, `m4a`, `opus`). Lite leaves out the codecs those files almost never use, such as AC-3 inside `m4a`. Both zips are laid out like the game folder, so Vortex and manual installs put the files next to `DS2.exe`.
+Install one of them. Both have every feature and play the same files (`wav`, `mp3`, `flac`, `ogg`, `m4a`, `opus`). Full also decodes the codecs those files almost never use, such as AC-3 inside `m4a`. Both zips are laid out like the game folder, so Vortex and manual installs put the files next to `DS2.exe`.
 
 ## Install
 
@@ -67,7 +67,7 @@ Remove the mod in Vortex, or delete `version.dll`, `ds2_musicplayer.asi`, `DS2So
 
 ## Build
 
-Needs Visual Studio Build Tools (C++) and the .NET SDK. `tools\package.ps1` builds the mod and helper and writes the release zips to `out\release\`; Lite only when `out\ffmpeg-lite\` holds the DLLs from `tools/ffmpeg-lite.sh`, which CI builds on Linux. `tests\run_tests.bat` runs the unit tests. Pushing a `v*` tag publishes the zips as a GitHub release; upload the same zips to Nexus (Main as the main file, Lite as optional).
+Needs Visual Studio Build Tools (C++) and the .NET SDK. `tools\package.ps1` builds the mod and helper and writes the release zips to `out\release\`. It needs the audio-only FFmpeg DLLs in `out\ffmpeg-lite\`: run `tools/ffmpeg-lite.sh` on Linux, or take the `ffmpeg-lite` artifact from CI. `tests\run_tests.bat` runs the unit tests. Pushing a `v*` tag publishes the zips as a GitHub release; upload the same zips to Nexus (Main as the main file, Full as optional).
 
 ## Credits and license
 

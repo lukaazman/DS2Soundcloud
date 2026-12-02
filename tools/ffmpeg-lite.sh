@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the audio-only FFmpeg DLLs for the Lite zip (Linux, mingw-w64 cross compiler, nasm).
+# Builds the audio-only FFmpeg DLLs for the main zip (Linux, mingw-w64 cross compiler, nasm).
 # Same source commit as the full DLLs in vendor/ffmpeg (headers and ABI match), but only what
 # the mod opens: m4a/opus (and the fallback for odd wav/mp3/flac/ogg files) plus their tags.
 # Output: out/ffmpeg-lite/{avcodec-63,avformat-63,avutil-61,swresample-7}.dll

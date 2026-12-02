@@ -61,7 +61,6 @@ jobs:
         run: |
           $v = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '0.0.0-dev' }
           ./tools/package.ps1 -Version $v
-          if (-not (Test-Path out/release/DS2-SoundCloud-Walkman-Lite-*.zip)) { throw 'Lite zip missing' }
 
       - name: Helper selfcheck
         shell: pwsh
