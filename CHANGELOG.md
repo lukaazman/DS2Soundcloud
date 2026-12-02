@@ -5,7 +5,7 @@
 - SoundCloud cover art in the music list and the now-playing panel (game version 1.10.89).
 - SoundCloud volume follows the game's own Master Volume and Walkman slider curves, measured against the original tracks.
 - SoundCloud shares the game's entry in the Windows volume mixer: no separate entry, the game's slider and mute apply to both.
-- Two files: Main holds everything needed to play; Full adds the readme and changelog. Fewer files in the game folder.
+- One zip with only what the game needs; the readme and changelog stay on GitHub.
 - Removed unused experimental jacket code.
 
 ## 1.0.0
