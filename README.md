@@ -18,7 +18,12 @@ No other mods are needed. The mod already contains both mods it depends on:
 
 ## Files
 
-One zip with everything needed to play: the mod, the SoundCloud helper, the ASI loader and FFmpeg. It is laid out like the game folder, so Vortex and manual installs put the files next to `DS2.exe`.
+| File | Size | Contents |
+|---|---|---|
+| Main | 50 MB | the mod, the SoundCloud helper, the ASI loader and the standard FFmpeg build |
+| Lite (optional) | 3 MB | the same, with an audio-only FFmpeg build (`tools/ffmpeg-lite.sh`) |
+
+Install one of them. Both have every feature and play the same files (`wav`, `mp3`, `flac`, `ogg`, `m4a`, `opus`). Lite leaves out the codecs those files almost never use, such as AC-3 inside `m4a`. Both zips are laid out like the game folder, so Vortex and manual installs put the files next to `DS2.exe`.
 
 ## Install
 
