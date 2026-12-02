@@ -41,7 +41,8 @@ static class Program
             Application.Run(new SignInForm());
             return 0;
         }
-        _player = new PlayerForm();
+        uint.TryParse(pipe.Substring(pipe.LastIndexOf('_') + 1), out uint gamePid);
+        _player = new PlayerForm(gamePid);
         new Thread(() => PipeServer(pipe)) { IsBackground = true }.Start();
         Application.Run(_player);
         return 0;

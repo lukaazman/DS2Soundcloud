@@ -24,9 +24,6 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
-#include <d3d12.h>
-#include <dxgi1_4.h>
-#include <wrl/client.h>
 #include "MinHook.h"
 #define DR_MP3_IMPLEMENTATION
 #include "dr_mp3.h"
@@ -60,14 +57,7 @@ extern "C" {
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 #undef STB_IMAGE_RESIZE_IMPLEMENTATION
-// jacket_bc7_core.h re-includes both of the above (declarations only, the
-// #undefs above stop the impl blocks from running twice in this TU)
 #pragma comment(lib, "psapi.lib")
-#pragma comment(lib, "avformat.lib")
-#pragma comment(lib, "avcodec.lib")
-#pragma comment(lib, "avutil.lib")
-#pragma comment(lib, "swresample.lib")
-#pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 
 // ============================================================
@@ -458,6 +448,7 @@ struct CustomTrack {
     bool isReady = false;     // WEM encoded and ready to play
     int scIndex = -1;         // >=0: SoundCloud track (silent WEM here, audio streams via helper)
     int scPlaylist = -1;      // SoundCloud playlist index for scIndex
+    std::string scArtwork;    // SoundCloud CDN URL; empty when no track artwork exists
 
     // set during injection
     void* pTrackResource = nullptr;
@@ -465,11 +456,6 @@ struct CustomTrack {
 
 static std::vector<CustomTrack> g_tracks;
 static bool g_injected = false;
-
-// BuildCustomJacketBc7() (cover art -> BC7 blocks) is defined further down,
-// next to the rest of the jacket-art pipeline.
-static bool BuildCustomJacketBc7(const CustomTrack& t, std::vector<uint8_t>& outBc7,
-                                  uint32_t& outW, uint32_t& outH);
 
 static size_t GetTrackCount() { return g_tracks.size(); }
 
@@ -666,12 +652,6 @@ static void* g_pSysResource = nullptr;
 // pointer to DSUICatalogueImageResource, captured the same way, used by the
 // (experimental, off by default) custom jacket slot borrowing below. This is
 // NOT DSUIInstallMenuDataSourceResource - r2 against the real DS2.exe shows
-// MissionImageTextures/HotSpringImageTextures/MusicJacketImageTextures/
-// ConstructionHoloImageTextures are declared on DSUICatalogueImageResource,
-// a separate type. Confirmed by walking the RTTI attrs-table pointer inside
-// each compound's own record, not just matching field-name offsets, which is
-// what led to reading these fields off the wrong object in the first place.
-static void* g_pCatalogueImageRes = nullptr;
 // forward decl - actual definition is later in the file
 static void* SafeReadPtr(void* base, size_t off);
 static bool SafeReadBytes(void* dst, const void* src, size_t n);
@@ -947,6 +927,18 @@ static void ScanMusicFolder() {
 // runtime download - the DLLs ship next to the .asi. See
 // vendor/ffmpeg/README.md for the pinned build this links against.
 // ============================================================
+
+// FFmpeg ships only in the full package. Its DLLs are delay-loaded (build.bat), so without them the mod
+// still runs: wav/mp3/flac/ogg decode natively, m4a/opus/aac and tags need FFmpeg.
+static bool FfmpegAvailable() {
+    static int ok = -1;
+    if (ok < 0) {
+        ok = LoadLibraryA("avutil-61.dll") && LoadLibraryA("swresample-7.dll") &&
+             LoadLibraryA("avcodec-63.dll") && LoadLibraryA("avformat-63.dll");
+        if (!ok) Log("[MUSICMOD] FFmpeg DLLs not found: m4a/opus/aac files and tags need the full package\n");
+    }
+    return ok == 1;
+}
 
 // last-resort decode, defined further down, used as the tail fallback
 // inside DecodeAudioFromBuffer for anything the native decoders above
@@ -1357,7 +1349,7 @@ static int64_t FFmpegMemSeek(void* opaque, int64_t offset, int whence) {
 static bool DecodeAudioViaFFmpeg(const std::vector<uint8_t>& fileData,
                                   std::vector<int16_t>& outSamples,
                                   uint32_t* outSampleRate) {
-    if (fileData.empty()) return false;
+    if (fileData.empty() || !FfmpegAvailable()) return false;
 
     FFmpegMemReader reader = { fileData.data(), (int64_t)fileData.size(), 0 };
     const int ioBufSize = 64 * 1024;
@@ -1475,6 +1467,7 @@ cleanup:
 // so non-ASCII filenames work the same as everywhere else in this file) and
 // never decodes a single packet, stays fast even for a big library.
 static void ReadAudioTags(CustomTrack& t) {
+    if (!FfmpegAvailable()) return; // no tags: title comes from the file name
     AVFormatContext* fmt = nullptr;
     if (avformat_open_input(&fmt, t.filepath.c_str(), nullptr, nullptr) != 0) return;
     if (avformat_find_stream_info(fmt, nullptr) < 0) { avformat_close_input(&fmt); return; }
@@ -1555,294 +1548,6 @@ static void CleanupLegacyFFmpegArtifacts() {
         Log("[MUSICMOD] cleaned up %.1f MB of leftovers from the old ffmpeg auto-download\n",
             freed / 1024.0 / 1024.0);
     }
-}
-
-// ============================================================
-// Custom jacket art (cover -> BC7)
-// ============================================================
-//
-// Pulls per-track cover art from an embedded ID3v2 APIC frame (mp3), a FLAC
-// METADATA_BLOCK_PICTURE, or a same-stem sidecar image, then letterboxes and
-// BC7-encodes it to match the game's own jacket dst format (BC7_UNORM_SRGB,
-// 512x320, 1 mip, see research/RESEARCH.md section 4). Cached under
-// sd_music/.cache/jacket/ the same way WEMs are cached, keyed off source
-// mtime.
-//
-// This half only produces the encoded bytes. Getting them onto a track's
-// actual jacket slot in-game is a separate D3D12/UITexture problem, see
-// research/RESEARCH.md section 4 for why the obvious approaches don't work.
-
-#include "jacket_bc7_core.h"
-
-static const uint32_t JACKET_CACHE_VERSION = 1; // bump to invalidate all cached art
-static const size_t JACKET_BC7_SIZE = (size_t)(JACKET_W / 4) * (JACKET_H / 4) * 16;
-
-static uint32_t ReadSynchsafe32(const uint8_t* p) {
-    return ((uint32_t)(p[0] & 0x7F) << 21) | ((uint32_t)(p[1] & 0x7F) << 14) |
-           ((uint32_t)(p[2] & 0x7F) << 7)  |  (uint32_t)(p[3] & 0x7F);
-}
-
-static uint32_t ReadBE32(const uint8_t* p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-
-static uint32_t ReadBE24(const uint8_t* p) {
-    return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
-}
-
-// finds and extracts the image payload from an ID3v2.3/2.4 APIC frame.
-// gaps, documented rather than handled: ID3v2.2's 3-char "PIC" frame (rare
-// these days), per-frame compression/encryption flags, and the global
-// unsynchronisation scheme applied to binary frame data (would need
-// desyncing 0xFF 0x00 pairs out of the image bytes, taggers essentially
-// never turn this on for APIC in practice so it's low value to handle).
-static bool ExtractId3Apic(const std::vector<uint8_t>& file, std::vector<uint8_t>& outImg) {
-    if (file.size() < 10 || memcmp(file.data(), "ID3", 3) != 0) return false;
-    uint8_t verMajor = file[3];
-    uint32_t tagSize = ReadSynchsafe32(&file[6]); // excludes the 10-byte header
-    size_t tagEnd = 10 + (size_t)tagSize;
-    if (tagEnd > file.size()) tagEnd = file.size();
-
-    size_t pos = 10;
-    if (file[5] & 0x40) { // extended header present
-        if (pos + 4 > tagEnd) return false;
-        uint32_t extSize = (verMajor >= 4) ? ReadSynchsafe32(&file[pos]) : ReadBE32(&file[pos]);
-        pos += (verMajor >= 4) ? extSize : extSize + 4;
-    }
-
-    while (pos + 10 <= tagEnd) {
-        char frameId[5] = {};
-        memcpy(frameId, &file[pos], 4);
-        uint32_t frameSize = (verMajor >= 4) ? ReadSynchsafe32(&file[pos + 4])
-                                              : ReadBE32(&file[pos + 4]);
-        size_t frameStart = pos + 10;
-        if (frameSize == 0 || frameStart + frameSize > tagEnd) break;
-
-        if (strcmp(frameId, "APIC") == 0) {
-            const uint8_t* f = &file[frameStart];
-            size_t flen = frameSize;
-            if (flen >= 4) {
-                uint8_t textEnc = f[0];
-                size_t i = 1;
-                size_t mimeStart = i;
-                while (i < flen && f[i] != 0) i++;
-                std::string mime((const char*)&f[mimeStart], i - mimeStart);
-                if (i < flen) {
-                    i++; // NUL after mime
-                    if (i < flen) {
-                        i++; // picture type byte
-                        // description, NUL-terminated in the frame's encoding
-                        // (1/2 = UTF-16, 2-byte NUL; 0/3 = Latin-1/UTF-8, 1-byte NUL)
-                        if (textEnc == 1 || textEnc == 2) {
-                            while (i + 1 < flen && !(f[i] == 0 && f[i + 1] == 0)) i += 2;
-                            i += 2;
-                        } else {
-                            while (i < flen && f[i] != 0) i++;
-                            i++;
-                        }
-                        if (i <= flen &&
-                            (_stricmp(mime.c_str(), "image/jpeg") == 0 ||
-                             _stricmp(mime.c_str(), "image/jpg") == 0 ||
-                             _stricmp(mime.c_str(), "image/png") == 0)) {
-                            outImg.assign(f + i, f + flen);
-                            if (!outImg.empty()) return true;
-                        }
-                    }
-                }
-            }
-        }
-        pos = frameStart + frameSize;
-    }
-    return false;
-}
-
-// finds and extracts the image payload from a FLAC METADATA_BLOCK_PICTURE.
-static bool ExtractFlacPicture(const std::vector<uint8_t>& file, std::vector<uint8_t>& outImg) {
-    if (file.size() < 4 || memcmp(file.data(), "fLaC", 4) != 0) return false;
-    size_t pos = 4;
-    for (;;) {
-        if (pos + 4 > file.size()) return false;
-        uint8_t header = file[pos];
-        bool isLast = (header & 0x80) != 0;
-        uint8_t blockType = header & 0x7F;
-        uint32_t blockLen = ReadBE24(&file[pos + 1]);
-        size_t blockStart = pos + 4;
-        if (blockStart + blockLen > file.size()) return false;
-
-        if (blockType == 6) { // PICTURE
-            const uint8_t* b = &file[blockStart];
-            size_t blen = blockLen;
-            if (blen >= 8) {
-                size_t i = 4; // skip picture type (u32 BE)
-                uint32_t mimeLen = ReadBE32(&b[i]); i += 4;
-                if (i + mimeLen <= blen) {
-                    std::string mime((const char*)&b[i], mimeLen);
-                    i += mimeLen;
-                    if (i + 4 <= blen) {
-                        uint32_t descLen = ReadBE32(&b[i]); i += 4;
-                        if (i + descLen + 20 <= blen) {
-                            i += descLen + 16; // description + width/height/depth/colors
-                            uint32_t dataLen = ReadBE32(&b[i]); i += 4;
-                            if (i + dataLen <= blen &&
-                                (_stricmp(mime.c_str(), "image/jpeg") == 0 ||
-                                 _stricmp(mime.c_str(), "image/png") == 0)) {
-                                outImg.assign(b + i, b + i + dataLen);
-                                if (!outImg.empty()) return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (isLast) return false;
-        pos = blockStart + blockLen;
-    }
-}
-
-// same-stem sidecar image (Artist - Title.jpg / .png next to the audio
-// file), falling back to a shared cover.jpg/folder.jpg in sd_music/ for
-// tracks with no per-track art at all.
-static bool FindSidecarImage(const std::wstring& audioPath, std::vector<uint8_t>& outImg) {
-    std::wstring stem = audioPath;
-    size_t dot = stem.rfind(L'.');
-    if (dot != std::wstring::npos) stem = stem.substr(0, dot);
-
-    const wchar_t* exts[] = { L".jpg", L".jpeg", L".png" };
-    for (const wchar_t* ext : exts) {
-        if (ReadFileWide(stem + ext, outImg)) return true;
-    }
-
-    size_t slash = audioPath.rfind(L'\\');
-    std::wstring dir = (slash != std::wstring::npos) ? audioPath.substr(0, slash + 1) : L"";
-    const wchar_t* fallbackNames[] = { L"cover", L"folder" };
-    for (const wchar_t* name : fallbackNames) {
-        for (const wchar_t* ext : exts) {
-            if (ReadFileWide(dir + name + ext, outImg)) return true;
-        }
-    }
-    return false;
-}
-
-static bool GetSourceImageBytes(const CustomTrack& t, std::vector<uint8_t>& outImg) {
-    const char* extDot = strrchr(t.filepath.c_str(), '.');
-    char ext[16] = {};
-    if (extDot) {
-        size_t ei = 0;
-        for (const char* p = extDot + 1; *p && ei < 15; p++, ei++)
-            ext[ei] = (char)tolower((unsigned char)*p);
-    }
-
-    std::vector<uint8_t> fileBytes;
-    if (ReadFileWide(t.filepath_w, fileBytes)) {
-        if (strcmp(ext, "mp3") == 0 && ExtractId3Apic(fileBytes, outImg)) return true;
-        if (strcmp(ext, "flac") == 0 && ExtractFlacPicture(fileBytes, outImg)) return true;
-    }
-    return FindSidecarImage(t.filepath_w, outImg);
-}
-
-// Returns true and fills outBc7/outW/outH on success. outBc7 is raw
-// BC7_UNORM_SRGB block data, 4x4 texel blocks, 16 bytes/block, row-major,
-// sized (outW/4)*(outH/4)*16. Returns false if no art was found for this
-// track or encoding failed (caller falls back to no custom jacket).
-static bool BuildCustomJacketBc7(const CustomTrack& t, std::vector<uint8_t>& outBc7,
-                                  uint32_t& outW, uint32_t& outH) {
-    outW = JACKET_W;
-    outH = JACKET_H;
-
-    char jacketDir[MAX_PATH];
-    snprintf(jacketDir, MAX_PATH, "%s\\sd_music\\.cache\\jacket", g_gameDir);
-    EnsureDirTree(jacketDir);
-
-    size_t baseStart = t.filepath.find_last_of("/\\");
-    std::string baseName = (baseStart == std::string::npos)
-                                ? t.filepath : t.filepath.substr(baseStart + 1);
-    std::string slug = SlugifyCacheName(baseName);
-    char cachePath[MAX_PATH];
-    snprintf(cachePath, MAX_PATH, "%s\\%s.v%u.bc7",
-             jacketDir, slug.c_str(), JACKET_CACHE_VERSION);
-
-    WIN32_FILE_ATTRIBUTE_DATA srcAttr, cacheAttr;
-    if (GetFileAttributesExW(t.filepath_w.c_str(), GetFileExInfoStandard, &srcAttr) &&
-        GetFileAttributesExA(cachePath, GetFileExInfoStandard, &cacheAttr) &&
-        CompareFileTime(&cacheAttr.ftLastWriteTime, &srcAttr.ftLastWriteTime) >= 0) {
-        FILE* cf = fopen(cachePath, "rb");
-        if (cf) {
-            std::vector<uint8_t> cached(JACKET_BC7_SIZE);
-            size_t got = fread(cached.data(), 1, cached.size(), cf);
-            fclose(cf);
-            if (got == cached.size()) {
-                outBc7 = std::move(cached);
-                return true;
-            }
-        }
-    }
-
-    std::vector<uint8_t> imgBytes;
-    if (!GetSourceImageBytes(t, imgBytes)) return false;
-
-    if (!EncodeImageBytesToBc7(imgBytes.data(), imgBytes.size(), outBc7, outW, outH)) {
-        Log("[MUSICMOD] jacket: found cover art bytes for %s but couldn't decode them (bad/unsupported image)\n",
-            t.filepath.c_str());
-        return false;
-    }
-
-    FILE* cf = fopen(cachePath, "wb");
-    if (cf) {
-        fwrite(outBc7.data(), 1, outBc7.size(), cf);
-        fclose(cf);
-    }
-
-    Log("[MUSICMOD] jacket: encoded custom cover for %s (%zu bytes)\n",
-        t.filepath.c_str(), outBc7.size());
-    return true;
-}
-
-// standalone verification: point DS2_MUSIC_JACKET_TEST_IMAGE at a real cover
-// image and DS2_MUSIC_JACKET_TEST_OUT at a .dds path, launch the game (or
-// even just crs-handler.exe, it loads this same .asi), and check the log.
-// Nobody can eyeball the in-game jacket result without a full RE pass on the
-// injection side, so this is the closest thing to visual verification
-// available right now: open the .dds in RenderDoc or GIMP w/ the DDS plugin
-// and confirm it's a real, non-garbage image rather than a solid mess.
-static void RunJacketTestIfRequested() {
-    char imgPath[MAX_PATH] = {};
-    char outPath[MAX_PATH] = {};
-    if (GetEnvironmentVariableA("DS2_MUSIC_JACKET_TEST_IMAGE", imgPath, MAX_PATH) == 0 ||
-        GetEnvironmentVariableA("DS2_MUSIC_JACKET_TEST_OUT", outPath, MAX_PATH) == 0) {
-        return;
-    }
-
-    Log("[MUSICMOD] jacket test: encoding %s -> %s\n", imgPath, outPath);
-    FILE* f = fopen(imgPath, "rb");
-    if (!f) {
-        Log("[MUSICMOD] jacket test: can't open %s\n", imgPath);
-        return;
-    }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    std::vector<uint8_t> fileData((size_t)sz);
-    fread(fileData.data(), 1, fileData.size(), f);
-    fclose(f);
-
-    std::vector<uint8_t> bc7;
-    uint32_t w = 0, h = 0;
-    if (!EncodeImageBytesToBc7(fileData.data(), fileData.size(), bc7, w, h)) {
-        Log("[MUSICMOD] jacket test: decode/encode failed for %s\n", imgPath);
-        return;
-    }
-
-    std::vector<uint8_t> dds;
-    WrapBc7AsDds(bc7, dds);
-
-    FILE* out = fopen(outPath, "wb");
-    if (!out) {
-        Log("[MUSICMOD] jacket test: can't write %s\n", outPath);
-        return;
-    }
-    fwrite(dds.data(), 1, dds.size(), out);
-    fclose(out);
-    Log("[MUSICMOD] jacket test: wrote %ux%u BC7 dds, %zu bytes\n", w, h, dds.size());
 }
 
 // Read exact duration in milliseconds from a PCM WEM (RIFF/WAVE) file.
@@ -2208,6 +1913,8 @@ static std::string lower_ext(const char* fname) {
 // ============================================================
 // Object creation helpers
 // ============================================================
+
+#include "sc_artwork.inc"
 
 static void* AllocObj(size_t size) {
     // use the process default heap so objects live alongside game objects
@@ -3057,6 +2764,7 @@ static void InjectCustomTracks(void* sysRes) {
     }
 
     g_injected = true;
+    InstallArtworkHook();
     Log("[MUSICMOD] injection complete\n");
 
     // Diagnostic: snapshot post-injection. Diff vs PRE shows how the engine
@@ -3225,103 +2933,6 @@ static void InjectCustomTracks(void* sysRes) {
 }
 
 // ============================================================
-// Custom jacket slot borrowing (experimental, off by default)
-// ============================================================
-// See research/RESEARCH.md section 4 for the full writeup. Short version:
-// custom tracks share the OG track's JacketUITexture, so any pixel-level
-// patch bleeds onto the OG row too. lraty-li/ds2MusicPlayerExtension's
-// public RE notes describe borrowing an already-resolved UITexture slot from
-// an unrelated array (HotSpringImageTextures etc) and overwriting its GPU
-// resource once it's genuinely private. Confirmed their offsets are real
-// (see the DSUIInstallMenuDataSourceResource block above) but their
-// PickJacketSlot takes the first structurally-valid entry with no check for
-// whether the game is using it this session - that's a real hot spring,
-// construction site, or mission's actual thumbnail, and overwriting it would
-// show our custom album art there instead for the rest of the session.
-//
-// The only slot this code will touch is one the deserializer allocated but
-// never populated: index >= count, < capacity. Those never had on-disk data
-// wired to them, so nothing this session iterates or renders them (anything
-// well-behaved bounds its loop by count, which we never modify). The
-// tradeoff: an unpopulated slot has no resolved UITexture/Texture/TextureDX12
-// chain to swap the pixels of either, so this alone doesn't finish the
-// feature - it just proves whether there's headroom to build on, which
-// nobody has confirmed on a real install yet. If count == capacity
-// everywhere (the more likely case for a tightly-packed deserialized
-// catalog), this stays a no-op forever and custom tracks keep sharing the OG
-// cover, same as today.
-static bool CustomJacketExperimentEnabled() {
-    char buf[8] = {};
-    if (GetEnvironmentVariableA("DS2_MUSIC_EXPERIMENTAL_JACKET", buf, sizeof(buf)) > 0
-        && buf[0] == '1') {
-        return true;
-    }
-    // Steam relaunches DS2.exe through its own DRM check on a plain double-click
-    // or direct exe launch, and the relaunched process doesn't inherit whatever
-    // env vars the original launcher had. A marker file next to sd_music/ works
-    // no matter how many hops the process goes through to start.
-    char markerPath[MAX_PATH];
-    snprintf(markerPath, MAX_PATH, "%s\\sd_music\\.experimental_jacket", g_gameDir);
-    DWORD attrs = GetFileAttributesA(markerPath);
-    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-// Read-only, always logged once per session when the resource shows up, so a
-// real test run leaves evidence behind either way instead of just "it didn't
-// crash." off=0x60 (MusicJacketImageTextures) is intentionally left out of
-// the dump below since that's the OG jackets themselves, not a borrow
-// candidate.
-static void LogInstallMenuArrayStats(void* res) {
-    static bool logged = false;
-    if (logged || !res) return;
-    logged = true;
-    struct { const char* name; size_t off; } arrs[] = {
-        {"MissionImageTextures", 0x30},
-        {"HotSpringImageTextures", 0x50},
-        {"ConstructionHoloImageTextures", 0x70},
-    };
-    Log("[MUSICMOD] custom jacket: DSUICatalogueImageResource @ %p captured\n", res);
-    for (auto& a : arrs) {
-        uint32_t count = 0, cap = 0;
-        void* entries = nullptr;
-        bool ok = SafeReadBytes(&count, (uint8_t*)res + a.off, 4) &&
-                  SafeReadBytes(&cap, (uint8_t*)res + a.off + 4, 4) &&
-                  SafeReadBytes(&entries, (uint8_t*)res + a.off + 8, 8);
-        if (ok) {
-            Log("[MUSICMOD] custom jacket:   %s count=%u capacity=%u entries=%p%s\n",
-                a.name, count, cap, entries,
-                cap > count ? "  <- unused capacity, could be a candidate" : "");
-        } else {
-            Log("[MUSICMOD] custom jacket:   %s <unreadable>\n", a.name);
-        }
-    }
-}
-
-// Returns a pointer to an inline 32-byte StreamingRef<UITexture> slot at
-// index >= count (never < count - that's real, in-use content), or nullptr
-// if none of the candidates has spare capacity. Deliberately does NOT bump
-// count: leaving it alone is what keeps the slot invisible to anything that
-// iterates these arrays by their own count field.
-static void* AcquirePrivateJacketSlot() {
-    if (!g_pCatalogueImageRes) return nullptr;
-    static const size_t candidates[] = { 0x30, 0x50, 0x70 };
-    for (size_t off : candidates) {
-        uint32_t count = 0, cap = 0;
-        uint8_t* entries = nullptr;
-        if (!SafeReadBytes(&count, (uint8_t*)g_pCatalogueImageRes + off, 4)) continue;
-        if (!SafeReadBytes(&cap, (uint8_t*)g_pCatalogueImageRes + off + 4, 4)) continue;
-        if (cap <= count) continue;
-        if (!SafeReadBytes(&entries, (uint8_t*)g_pCatalogueImageRes + off + 8, 8) || !entries) continue;
-        void* slot = entries + (size_t)count * 32;
-        Log("[MUSICMOD] custom jacket: borrowing spare slot @ array+0x%zx index %u (cap=%u) -> %p\n",
-            off, count, cap, slot);
-        return slot;
-    }
-    Log("[MUSICMOD] custom jacket: no array has spare capacity, staying disabled\n");
-    return nullptr;
-}
-
-// ============================================================
 // IStreamingSystem::Events listener
 // ============================================================
 // vtable must match game's Events layout:
@@ -3341,17 +2952,6 @@ public:
 
             const char* name = ObjTypeName(obj);
             if (!name) continue;
-
-            if (strcmp(name, "DSUICatalogueImageResource") == 0) {
-                g_pCatalogueImageRes = obj;
-                LogInstallMenuArrayStats(obj);
-                if (CustomJacketExperimentEnabled()) {
-                    Log("[MUSICMOD] custom jacket: experiment enabled, checking for spare capacity\n");
-                    AcquirePrivateJacketSlot();
-                } else {
-                    Log("[MUSICMOD] custom jacket: experiment disabled (set DS2_MUSIC_EXPERIMENTAL_JACKET=1 or create sd_music\\.experimental_jacket to check)\n");
-                }
-            }
 
             if (strcmp(name, "DSMusicPlayerSystemResource") == 0) {
                 Log("[MUSICMOD] OnFinishLoadGroup: found DSMusicPlayerSystemResource @ %p\n", obj);
@@ -6618,10 +6218,6 @@ static bool TryScanModule(HMODULE hMod, const char* modName,
 
 static volatile LONG g_initGuard = 0;
 
-// Loads albumjacket/fingerprints/large_*.bc7 into g_fingerprints. Kept in
-// its own function because InitThread uses __try and can't have non-trivial
-// destructors in the same body.
-
 static DWORD WINAPI InitThread(LPVOID) {
     if (InterlockedCompareExchange(&g_initGuard, 1, 0) != 0) return 0;
     QueryPerformanceFrequency(&g_perfFreq);
@@ -6655,10 +6251,6 @@ static DWORD WINAPI InitThread(LPVOID) {
     // overflow hits this before game SEH runs, so we always log the fault
     // before process dies.
     AddVectoredExceptionHandler(1, CrashDumpVEH);
-
-    // env-var-gated jacket encode test, see RunJacketTestIfRequested. No-op
-    // unless both DS2_MUSIC_JACKET_TEST_IMAGE/_OUT are set.
-    RunJacketTestIfRequested();
 
     // heartbeat thread: one line every 30s so the tail of the log tells us
     // when the game died (and whether the mod was still running).
@@ -7187,201 +6779,6 @@ resolve_wwise:
 }
 
 // ============================================================
-// Custom jacket D3D12 plumbing (experimental, off by default, dormant)
-// ============================================================
-// This creates a BC7 texture on our own device/queue/command-list and
-// uploads pixel bytes into it. It does NOT touch anything the game reads
-// yet - there's no code anywhere that calls CreateBc7JacketTexture, because
-// doing anything useful with the result still needs a real
-// UITexture/Texture/TextureDX12 object graph for the engine's renderer to
-// walk, and building that from scratch is the same wall section 4's attempt
-// 4 hit and didn't solve (the type descriptor reports a UITexture size of
-// 0x38, which is wrong for the real runtime instance, and the deserializer-
-// driven true size was never traced). AcquirePrivateJacketSlot() above only
-// gets you a blank, never-resolved StreamingRef - there's nothing existing
-// to point it at yet.
-//
-// So this is infrastructure for whoever picks up that wall next, kept
-// dormant and inert until there's a real target to upload into. It's never
-// been run against a live device - there's no verified caller to exercise it
-// with in this pass.
-//
-// D3D12CreateDevice is a plain exported C function, so capturing the
-// device pointer needs no vtable index guessing (that only matters for
-// hooking methods on an interface, not for calling into or hooking a normal
-// export). Everything downstream (CreateCommandQueue, CreateCommittedResource,
-// etc) is called normally through the vtable once we hold a real ID3D12Device*.
-using Microsoft::WRL::ComPtr;
-
-typedef HRESULT (WINAPI* D3D12CreateDeviceFn)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
-static D3D12CreateDeviceFn g_origD3D12CreateDevice = nullptr;
-static ComPtr<ID3D12Device> g_jacketDevice;
-
-static HRESULT WINAPI Hook_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL minLevel,
-                                              REFIID riid, void** ppDevice) {
-    HRESULT hr = g_origD3D12CreateDevice(pAdapter, minLevel, riid, ppDevice);
-    if (SUCCEEDED(hr) && ppDevice && *ppDevice && !g_jacketDevice) {
-        ID3D12Device* dev = nullptr;
-        if (SUCCEEDED(((IUnknown*)(*ppDevice))->QueryInterface(IID_PPV_ARGS(&dev)))) {
-            g_jacketDevice.Attach(dev);
-            Log("[MUSICMOD] custom jacket: captured ID3D12Device @ %p\n", dev);
-        }
-    }
-    return hr;
-}
-
-// Polls for d3d12.dll to load (it isn't loaded yet at DllMain time - our ASI
-// loads well before the game's own graphics init) then hooks the export.
-static DWORD WINAPI InstallD3D12DeviceHookThread(LPVOID) {
-    HMODULE hD3D12 = nullptr;
-    for (int tries = 0; tries < 300 && !hD3D12; tries++) {  // up to ~60s
-        hD3D12 = GetModuleHandleA("d3d12.dll");
-        if (!hD3D12) Sleep(200);
-    }
-    if (!hD3D12) {
-        Log("[MUSICMOD] custom jacket: d3d12.dll never loaded, giving up on device hook\n");
-        return 0;
-    }
-    void* fn = (void*)GetProcAddress(hD3D12, "D3D12CreateDevice");
-    if (!fn) {
-        Log("[MUSICMOD] custom jacket: no D3D12CreateDevice export\n");
-        return 0;
-    }
-    void* tramp = InstallHookMH(fn, (void*)Hook_D3D12CreateDevice, "D3D12CreateDevice");
-    if (tramp) g_origD3D12CreateDevice = (D3D12CreateDeviceFn)tramp;
-    return 0;
-}
-
-// Creates a DEFAULT-heap BC7_UNORM_SRGB texture and uploads bc7 into it via
-// an UPLOAD-heap staging resource + CopyTextureRegion, on our own command
-// queue/allocator/list (not the game's - a device can host any number of
-// independent queues, this doesn't touch the game's rendering pipeline at
-// all). Synchronous: creates a throwaway fence and waits on it, fine for a
-// rare one-shot upload, would be wrong on a per-frame path. Returns the
-// texture resource, or null on any failure (logs why).
-//
-// UNTESTED against a real device. w/h and the BC7_UNORM_SRGB format,
-// D3D12_HEAP_FLAG_NONE, and D3D12_RESOURCE_STATE_COMMON come from
-// lraty-li's public writeup of what worked for them, not from anything we
-// independently confirmed about DS2's actual jacket dst format this pass.
-static ComPtr<ID3D12Resource> CreateBc7JacketTexture(const std::vector<uint8_t>& bc7,
-                                                      uint32_t w, uint32_t h) {
-    if (!g_jacketDevice) {
-        Log("[MUSICMOD] custom jacket: no device captured, can't build texture\n");
-        return nullptr;
-    }
-    if (w % 4 || h % 4 || bc7.size() != (size_t)(w / 4) * (h / 4) * 16) {
-        Log("[MUSICMOD] custom jacket: bad BC7 buffer (%zu bytes for %ux%u)\n", bc7.size(), w, h);
-        return nullptr;
-    }
-
-    D3D12_HEAP_PROPERTIES defaultHeap = { D3D12_HEAP_TYPE_DEFAULT };
-    D3D12_RESOURCE_DESC texDesc = {};
-    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    texDesc.Width = w;
-    texDesc.Height = h;
-    texDesc.DepthOrArraySize = 1;
-    texDesc.MipLevels = 1;
-    texDesc.Format = DXGI_FORMAT_BC7_UNORM_SRGB;
-    texDesc.SampleDesc.Count = 1;
-    texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-
-    ComPtr<ID3D12Resource> tex;
-    HRESULT hr = g_jacketDevice->CreateCommittedResource(
-        &defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
-        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&tex));
-    if (FAILED(hr)) {
-        Log("[MUSICMOD] custom jacket: CreateCommittedResource (default) failed hr=0x%08lX\n", (long)hr);
-        return nullptr;
-    }
-
-    UINT64 uploadSize = 0;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout = {};
-    UINT numRows = 0;
-    UINT64 rowSizeBytes = 0;
-    g_jacketDevice->GetCopyableFootprints(&texDesc, 0, 1, 0, &layout, &numRows, &rowSizeBytes, &uploadSize);
-
-    D3D12_HEAP_PROPERTIES uploadHeap = { D3D12_HEAP_TYPE_UPLOAD };
-    D3D12_RESOURCE_DESC bufDesc = {};
-    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bufDesc.Width = uploadSize;
-    bufDesc.Height = 1;
-    bufDesc.DepthOrArraySize = 1;
-    bufDesc.MipLevels = 1;
-    bufDesc.Format = DXGI_FORMAT_UNKNOWN;
-    bufDesc.SampleDesc.Count = 1;
-    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-    ComPtr<ID3D12Resource> staging;
-    hr = g_jacketDevice->CreateCommittedResource(
-        &uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging));
-    if (FAILED(hr)) {
-        Log("[MUSICMOD] custom jacket: CreateCommittedResource (upload) failed hr=0x%08lX\n", (long)hr);
-        return nullptr;
-    }
-
-    void* mapped = nullptr;
-    hr = staging->Map(0, nullptr, &mapped);
-    if (FAILED(hr)) {
-        Log("[MUSICMOD] custom jacket: staging Map failed hr=0x%08lX\n", (long)hr);
-        return nullptr;
-    }
-    // BC7 rows are 4-texel-tall blocks (row pitch may be padded to
-    // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, so copy row by row, not as one blob).
-    const uint8_t* src = bc7.data();
-    size_t srcRowBytes = (size_t)(w / 4) * 16;
-    uint8_t* dst = (uint8_t*)mapped + layout.Offset;
-    for (UINT row = 0; row < numRows; row++) {
-        memcpy(dst + (size_t)row * layout.Footprint.RowPitch, src + row * srcRowBytes, srcRowBytes);
-    }
-    staging->Unmap(0, nullptr);
-
-    ComPtr<ID3D12CommandAllocator> alloc;
-    ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12Fence> fence;
-    HANDLE fenceEvent = nullptr;
-    bool ok = SUCCEEDED(g_jacketDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) &&
-              SUCCEEDED(g_jacketDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list)));
-    if (ok) {
-        D3D12_COMMAND_QUEUE_DESC qd = {};
-        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        ok = SUCCEEDED(g_jacketDevice->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) &&
-             SUCCEEDED(g_jacketDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
-    }
-    if (!ok) {
-        Log("[MUSICMOD] custom jacket: command queue/list/fence setup failed\n");
-        return nullptr;
-    }
-    fenceEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-
-    D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
-    dstLoc.pResource = tex.Get();
-    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    dstLoc.SubresourceIndex = 0;
-    D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-    srcLoc.pResource = staging.Get();
-    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    srcLoc.PlacedFootprint = layout;
-    list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-    list->Close();
-
-    ID3D12CommandList* lists[] = { list.Get() };
-    queue->ExecuteCommandLists(1, lists);
-    queue->Signal(fence.Get(), 1);
-    if (fence->GetCompletedValue() < 1) {
-        fence->SetEventOnCompletion(1, fenceEvent);
-        WaitForSingleObject(fenceEvent, 10000);
-    }
-    CloseHandle(fenceEvent);
-
-    Log("[MUSICMOD] custom jacket: uploaded %zu BC7 bytes into %ux%u texture @ %p\n",
-        bc7.size(), w, h, tex.Get());
-    return tex;
-}
-
-// ============================================================
 // Entry point
 // ============================================================
 
@@ -7442,16 +6839,6 @@ BOOL APIENTRY DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
         // Install CreateThread hook FIRST so DS2's render threads (created
         // shortly after our DllMain returns) all get bumped stacks.
         InstallCreateThreadHook();
-        // g_gameDir is normally derived in InitThread, but that runs on its own
-        // thread and hasn't necessarily finished yet - CustomJacketExperimentEnabled's
-        // marker-file check needs it now, so grab it here too. Cheap, and InitThread
-        // redoing the same GetModuleFileNameA call right after is harmless.
-        GetModuleFileNameA(nullptr, g_gameDir, MAX_PATH);
-        char* slEarly = strrchr(g_gameDir, '\\');
-        if (slEarly) *slEarly = '\0';
-        if (CustomJacketExperimentEnabled()) {
-            CreateThread(nullptr, 0, InstallD3D12DeviceHookThread, nullptr, 0, nullptr);
-        }
         CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         // Quiet shutdown: stop logging immediately so the heartbeat / decode

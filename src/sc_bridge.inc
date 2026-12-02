@@ -30,19 +30,36 @@ static int g_scVolume = 100;                     // volume= trim, applied on top
 static std::atomic<float> g_scGameVolume{100.f}; // Walkman volume slider (RTPC, 0-100)
 static std::atomic<float> g_scMasterVolume{100.f}; // Options > Audio > Master Volume (RTPC, 0-100)
 static const uint32_t SC_MASTER_VOLUME_RTPC = 3284068560u;  // set at load with the menu value (17 seen for 17)
-// Linear gain of SoundCloud audio at Walkman 100 / Master 100. The game's sliders rise fast at the low end
-// (user report), so both use sqrt: 50 = -3 dB, 17 = -7.7 dB. Base set so Master 17 / Walkman 100 gives ~0.016,
-// the level heard as closest to the OG tracks.
-static const double SC_BASE_GAIN = 0.04;
+// SoundCloud level at Master 100 / Walkman 75 (both curves at 0 dB). Set from an in-game loopback
+// measurement (2026-12-02): original tracks were 2.2 dB louder than SoundCloud at 0.0484, at two slider positions.
+static const double SC_BASE_GAIN = 0.0623;
 static const uint32_t SC_WALKMAN_VOLUME_RTPC = 4110171568u; // Walkman volume slider, 0-100
 
 // p = playlist index, index = position inside that playlist (widget skip() index)
-struct ScMeta { int p = 0; int index = 0; std::string title, user; double durationMs = 0; };
+struct ScMeta { int p = 0; int index = 0; std::string title, user, artwork; double durationMs = 0; };
+static std::string ScArtworkKey(const std::string& url) {
+    uint64_t hash = 14695981039346656037ull;
+    for (unsigned char c : url) { hash ^= c; hash *= 1099511628211ull; }
+    char key[17]; snprintf(key, sizeof(key), "%016llx", (unsigned long long)hash);
+    return key;
+}
 static std::vector<ScMeta> g_scMeta;
 static std::mutex g_scMetaMx;
 static void ScWriteStatus(const std::string& text);
 static std::string ScStatusText(const std::vector<std::string>& titles, const std::vector<ScMeta>& meta);
 static std::vector<ScMeta> g_scFresh; // list reported after injection (playlist changed since the cache)
+
+static std::string ScCurrentArtwork(int playlist, int index, const std::string& cached) {
+    std::lock_guard<std::mutex> lk(g_scMetaMx);
+    for (const auto& old : g_scMeta) {
+        if (old.p != playlist || old.index != index) continue;
+        for (const auto& fresh : g_scFresh)
+            if (fresh.p == playlist && fresh.title == old.title && fresh.user == old.user)
+                return fresh.artwork;
+        break;
+    }
+    return cached;
+}
 
 // ---- tiny JSON string helpers (only what the helper protocol needs) ----
 static void ScAppendUtf8(std::string& out, uint32_t cp) {
@@ -107,6 +124,9 @@ static std::vector<ScMeta> ScParseTracksEvent(const std::string& line) {
         size_t d = ScFindKey(line, "duration", after);
         if (d == std::string::npos) break;
         m.durationMs = atof(line.c_str() + d);
+        size_t end = line.find('}', d), a = ScFindKey(line, "artwork", d);
+        if (a != std::string::npos && end != std::string::npos && a < end)
+            ScParseString(line, a, m.artwork);
         if ((int)counts.size() <= m.p) counts.resize(m.p + 1, 0);
         m.index = counts[m.p]++;
         pos = d;
@@ -203,7 +223,7 @@ static std::string ScJoinUrls() {
 }
 
 // cache format: line 1 = URLs joined by tabs; "P\t<p>\t<title>" per playlist;
-// "T\t<p>\t<durationMs>\t<user>\t<title>" per track, in playlist order. Tabs/newlines in names become spaces.
+// "T\t<p>\t<durationMs>\t<user>\t<title>\t<artwork>" per track. Old cache rows may omit artwork.
 static void ScSaveCache(const std::vector<ScMeta>& v) {
     char dir[MAX_PATH]; snprintf(dir, MAX_PATH, "%s\\sd_music\\.cache", g_gameDir);
     CreateDirectoryA(dir, nullptr);
@@ -212,7 +232,7 @@ static void ScSaveCache(const std::vector<ScMeta>& v) {
     auto clean = [](std::string s) { for (auto& c : s) if (c == '\t' || c == '\n' || c == '\r') c = ' '; return s; };
     fprintf(f, "%s\n", ScJoinUrls().c_str());
     for (size_t i = 0; i < g_scPlaylistTitles.size(); i++) fprintf(f, "P\t%zu\t%s\n", i, clean(g_scPlaylistTitles[i]).c_str());
-    for (auto& m : v) fprintf(f, "T\t%d\t%.0f\t%s\t%s\n", m.p, m.durationMs, clean(m.user).c_str(), clean(m.title).c_str());
+    for (auto& m : v) fprintf(f, "T\t%d\t%.0f\t%s\t%s\t%s\n", m.p, m.durationMs, clean(m.user).c_str(), clean(m.title).c_str(), clean(m.artwork).c_str());
     fclose(f);
 }
 
@@ -241,6 +261,7 @@ static std::vector<ScMeta> ScLoadCache() {
             titles[i] = col[2];
         } else if (col[0][0] == 'T' && col.size() >= 5) {
             ScMeta m; m.p = atoi(col[1]); m.durationMs = atof(col[2]); m.user = col[3]; m.title = col[4];
+            if (col.size() >= 6) m.artwork = col[5];
             if (m.p < 0) m.p = 0;
             if ((int)counts.size() <= m.p) counts.resize(m.p + 1, 0);
             m.index = counts[m.p]++;
@@ -253,11 +274,23 @@ static std::vector<ScMeta> ScLoadCache() {
 }
 
 // ---- pipe I/O (overlapped: one handle is read by a thread and written by others) ----
-// Linear gain for the helper: base level x sqrt(Walkman slider) x sqrt(Master Volume) x volume= (percent).
+// The game's own RTPC curves (Init bank, game v1.10.89), as linear gain (Wwise dB scaling stores gain - 1).
+// Master Volume: Sine 0 -> 1 over 0..100, then linear to +2.2 dB at 110 (FX share set on the master bus).
+static double ScMasterCurve(float v) {
+    if (v <= 0) return 0.0;
+    if (v <= 100) return sin(v / 100.0 * 1.5707963267948966);
+    if (v <= 105) return 1.0 + 0.109 * (v - 100) / 5.0;
+    return v >= 110 ? 1.292 : 1.109 + 0.183 * (v - 105) / 5.0;
+}
+// Walkman slider on the music buses: Exp1 (t^1.41) 0 -> 1 over 0..75, then linear to +2.2 dB at 100.
+static double ScWalkmanCurve(float v) {
+    if (v <= 0) return 0.0;
+    if (v <= 75) return pow(v / 75.0, 1.41);
+    return v >= 100 ? 1.292 : 1.0 + 0.292 * (v - 75) / 25.0;
+}
+// Linear gain for the helper: base level x Master curve x Walkman curve x volume= (percent).
 static double ScEffectiveGain(int trim, float walkman, float master) {
-    auto unit = [](float v) { return v <= 0 ? 0.0 : v >= 100 ? 1.0 : v / 100.0; };
-    double w = unit(walkman), m = unit(master);
-    double g = SC_BASE_GAIN * sqrt(w) * sqrt(m) * (trim < 0 ? 0 : trim) / 100.0;
+    double g = SC_BASE_GAIN * ScMasterCurve(master) * ScWalkmanCurve(walkman) * (trim < 0 ? 0 : trim) / 100.0;
     return g > 1.0 ? 1.0 : g;
 }
 
@@ -337,7 +370,7 @@ static bool ScLaunchAndConnect() {
     snprintf(exe, MAX_PATH, "%s\\Ds2ScHelper\\DS2SoundCloud.exe", g_gameDir);
     if (GetFileAttributesA(exe) == INVALID_FILE_ATTRIBUTES) {
         Log("[SC] helper not found: %s\n", exe);
-        ScWriteStatus("SoundCloud cannot play: the Ds2ScHelper folder is missing next to DS2.exe. Unzip the mod again.");
+        ScWriteStatus("SoundCloud cannot play: the Ds2ScHelper folder is missing next to DS2.exe. Install the SoundCloud helper file or the full package.");
         g_scFetchDone = true;
         return false;
     }
@@ -594,6 +627,7 @@ static size_t ScAddTracks() {
         t.stableId = StableTrackIdFromName(seenCount ? key + "#" + std::to_string(seenCount) : key);
         t.scPlaylist = m.p;
         t.scIndex = m.index;
+        t.scArtwork = m.artwork;
         t.channels = 2; t.sampleRate = SC_SILENT_RATE; t.bitsPerSample = 16;
         t.durationMs = m.durationMs;
         t.durationSec = (uint16_t)((m.durationMs / 1000.0) > 65535.0 ? 65535.0 : (m.durationMs / 1000.0));

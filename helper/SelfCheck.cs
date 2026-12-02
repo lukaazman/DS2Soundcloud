@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 // DS2SoundCloud.exe --selfcheck : offline assertions for link handling and config. Exit 0 = pass.
 static class SelfCheck
@@ -20,6 +21,12 @@ static class SelfCheck
         Check(Links.Normalize("https://soundcloud.com/") == null, "reject bare host");
         Check(Links.Normalize("") == null && Links.Normalize(null) == null, "reject empty");
         Check(Links.Normalize("https://evilsoundcloud.com/a") == null, "reject lookalike host");
+        Check(Math.Abs(SessionVolume.WidgetVolume(0.0165f) - 1.65f) < 0.00001f, "fractional widget volume");
+        Check(SessionVolume.WidgetVolume(2f) == 100f && SessionVolume.WidgetVolume(-1f) == 0f, "widget volume range");
+        Check(Artwork.ValidUrl("https://i1.sndcdn.com/art.jpg") && !Artwork.ValidUrl("https://sndcdn.com.evil.example/a") && !Artwork.ValidUrl("http://sndcdn.com/a"), "artwork hosts");
+        Check(Artwork.Key("hello") == "a430d84680aabd0b", "artwork cache key");
+        Check(Artwork.LargeUrl("https://i1.sndcdn.com/x-large.jpg") == "https://i1.sndcdn.com/x-t500x500.jpg", "artwork size");
+        Check(Artwork.Urls("{\"tracks\":[{\"artwork\":\"https://i1.sndcdn.com/a\"},{\"artwork\":\"https://example.com/a\"},{}]}").Count() == 1, "artwork metadata filtering");
 
         foreach (var f in Failures) Console.WriteLine("FAIL: " + f);
         Console.WriteLine(Failures.Count == 0 ? "SELFCHECK OK" : "SELFCHECK FAILED (" + Failures.Count + ")");

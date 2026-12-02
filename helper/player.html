@@ -7,7 +7,7 @@
 <script>
 (function () {
   var iframe = document.getElementById('w');
-  var urls = [], lists = [], current = -1, vol = 100, loading = false, pendingPlay = null, bound = false;
+  var urls = [], lists = [], current = -1, vol = 0, loading = false, pendingPlay = null, bound = false;
   var post = function (o) { window.chrome.webview.postMessage(JSON.stringify(o)); };
 
   function bindEvents() {
@@ -34,7 +34,7 @@
       loading = false;
       var flat = [];
       // key order matters: the mod's parser expects p, title, user, duration
-      lists.forEach(function (l, i) { l.forEach(function (t) { flat.push({ p: i, title: t.title, user: t.user, duration: t.duration }); }); });
+      lists.forEach(function (l, i) { l.forEach(function (t) { flat.push({ p: i, title: t.title, user: t.user, duration: t.duration, artwork: t.artwork }); }); });
       if (SCW.widget) SCW.widget.setVolume(vol);
       post({ ev: 'tracks', tracks: flat });
       if (pendingPlay) { var q = pendingPlay; pendingPlay = null; play(q.p, q.index); }
@@ -66,7 +66,8 @@
       case 'sync': // follow the game's voice position when the widget drifts more than 2 s
         if (w && !loading) w.getPosition(function (pos) { if (Math.abs(pos - m.pos) > 2000) w.seekTo(m.pos); });
         break;
-      case 'volume': vol = Math.max(0, Math.min(100, m.value | 0)); if (w && !SCW.resolving) w.setVolume(vol); break;
+      // fractional percent: the widget plays 0.2 at exactly 1/100 of 20, and game-matched levels sit below 1
+      case 'volume': vol = Math.max(0, Math.min(100, +m.value || 0)); if (w && !SCW.resolving) w.setVolume(vol); break;
     }
   });
   post({ ev: 'hello' });
