@@ -11,7 +11,27 @@ permissions:
   contents: write
 
 jobs:
+  ffmpeg-lite:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: out/ffmpeg-lite
+          key: ffmpeg-lite-${{ hashFiles('tools/ffmpeg-lite.sh') }}
+      - name: Build audio-only FFmpeg
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq gcc-mingw-w64-x86-64 nasm
+          sh tools/ffmpeg-lite.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-lite
+          path: out/ffmpeg-lite/*.dll
+
   build:
+    needs: ffmpeg-lite
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -27,6 +47,11 @@ jobs:
             vendor/ffmpeg/LICENSE.txt
           key: ffmpeg-${{ hashFiles('vendor/ffmpeg/fetch.bat') }}
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-lite
+          path: out/ffmpeg-lite
+
       - name: Unit tests
         shell: cmd
         run: tests\run_tests.bat
@@ -36,6 +61,7 @@ jobs:
         run: |
           $v = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '0.0.0-dev' }
           ./tools/package.ps1 -Version $v
+          if (-not (Test-Path out/release/DS2-SoundCloud-Walkman-Lite-*.zip)) { throw 'Lite zip missing' }
 
       - name: Helper selfcheck
         shell: pwsh

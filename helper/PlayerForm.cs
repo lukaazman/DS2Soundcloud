@@ -69,7 +69,7 @@ class PlayerForm : Form
     // mod -> page; a load also starts the playlist-title lookup
     public async void FromMod(string line)
     {
-        Program.Log("mod> " + line);
+        Program.Log("mod> " + (line.Contains("\"cmd\":\"load\"") ? "load (" + Sc.StringArray(line, "urls").Count + " links)" : line));
         if (line.Contains("\"cmd\":\"load\""))
         {
             // hand-edited soundcloud.txt may hold share links: clean them and expand on.soundcloud.com links
@@ -77,7 +77,7 @@ class PlayerForm : Form
             var raw = Sc.StringArray(line, "urls");
             var urls = await Task.WhenAll(raw.Select(Links.ResolveAsync));
             for (int i = 0; i < urls.Length; i++)
-                if (urls[i] == null) { Program.Log("bad link: " + raw[i]); urls[i] = raw[i]; } // keep index; the page reports it as failed
+                if (urls[i] == null) { Program.Log("bad link #" + (i + 1)); urls[i] = raw[i]; } // keep index; the page reports it as failed
             _titles = Sc.TitlesAsync(urls);
             line = "{\"cmd\":\"load\",\"urls\":[" + string.Join(",", urls.Select(Sc.Quote)) + "]}";
             _pageHold = false;

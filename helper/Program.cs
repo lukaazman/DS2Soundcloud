@@ -75,7 +75,10 @@ static class Program
 
     static void PipeServer(string name)
     {
-        using (var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+        // only this Windows user (the game) may connect
+        var security = new PipeSecurity();
+        security.AddAccessRule(new PipeAccessRule(System.Security.Principal.WindowsIdentity.GetCurrent().User, PipeAccessRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+        using (var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security))
         {
             WatchGame(name);
             server.WaitForConnection();
