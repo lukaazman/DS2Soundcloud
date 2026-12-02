@@ -47,6 +47,7 @@ int main() {
     CHECK(v[1].title == "Note \xF0\x9F\x8E\xB5");        // musical note emoji
     CHECK(v[1].user == "X\\Y" && v[1].durationMs > 215500 && v[1].durationMs < 215501);
     CHECK(ScParseTracksEvent("{\"ev\":\"play\"}").empty());
+    CHECK(ScParseTracksEvent(R"({"ev":"tracks","tracks":[{"p":2147483647,"title":"A","user":"u","duration":1}]})").empty()); // bogus index
     auto artwork = ScParseTracksEvent(R"({"ev":"tracks","tracks":[{"p":0,"title":"A","user":"u","duration":1,"artwork":"https://i1.sndcdn.com/art.jpg"},{"p":0,"title":"B","user":"u","duration":2}]})");
     CHECK(artwork.size() == 2 && artwork[0].artwork == "https://i1.sndcdn.com/art.jpg" && artwork[1].artwork.empty());
     auto laterArtwork = ScParseTracksEvent(R"({"tracks":[{"p":0,"title":"A","user":"u","duration":1},{"p":0,"title":"B","user":"u","duration":2,"artwork":"https://i1.sndcdn.com/b.jpg"}]})");

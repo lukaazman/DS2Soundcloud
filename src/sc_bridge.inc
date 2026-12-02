@@ -114,7 +114,7 @@ static std::vector<ScMeta> ScParseTracksEvent(const std::string& line) {
         if (pp == std::string::npos) break;
         ScMeta m;
         m.p = atoi(line.c_str() + pp);
-        if (m.p < 0) m.p = 0;
+        if (m.p < 0 || m.p >= 4096) break; // index into soundcloud.txt links; a bogus value must not size counts
         size_t t = ScFindKey(line, "title", pp);
         if (t == std::string::npos) break;
         size_t after = ScParseString(line, t, m.title);
@@ -328,6 +328,7 @@ static void ScEventLoop() {
         else if (ok) GetOverlappedResult(g_scPipe, &ov, &got, TRUE);
         if (!ok || got == 0) break;
         acc.append(buf, got);
+        if (acc.size() > 16 * 1024 * 1024) { Log("[SC] helper line too long, disconnecting\n"); break; }
         size_t nl;
         while ((nl = acc.find('\n')) != std::string::npos) {
             std::string line = acc.substr(0, nl); acc.erase(0, nl + 1);
@@ -386,7 +387,8 @@ static bool ScLaunchAndConnect() {
     }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     for (int i = 0; i < 100; i++) { // up to ~20 s
-        g_scPipe = CreateFileW(SC_PIPE, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        g_scPipe = CreateFileW(SC_PIPE, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (g_scPipe != INVALID_HANDLE_VALUE) break;
         Sleep(200);
     }

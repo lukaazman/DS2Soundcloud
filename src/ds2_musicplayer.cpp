@@ -52,6 +52,8 @@ extern "C" {
 #undef C
 #undef R
 #define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG // artwork comes from the network: no rarely used decoders
+#define STBI_ONLY_PNG
 #include "stb_image.h"
 #undef STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
