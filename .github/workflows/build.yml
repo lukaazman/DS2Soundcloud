@@ -40,7 +40,7 @@ jobs:
       - name: Helper selfcheck
         shell: pwsh
         run: |
-          $out = ./out/release/stage/Ds2ScHelper/DS2SoundCloud.exe --selfcheck | Out-String
+          $out = ./out/release/helper/Ds2ScHelper/DS2SoundCloud.exe --selfcheck | Out-String
           if ($out -notmatch 'SELFCHECK OK') { throw $out }
 
       - uses: actions/upload-artifact@v4

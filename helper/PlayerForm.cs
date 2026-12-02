@@ -15,8 +15,9 @@ class PlayerForm : Form
     bool _pageReady;
     readonly Queue<string> _queue = new Queue<string>();
 
-    public PlayerForm()
+    public PlayerForm(uint gamePid)
     {
+        SessionVolume.GamePid = gamePid;
         Text = "DS2 SoundCloud Walkman";
         Controls.Add(_wv);
         FormBorderStyle = FormBorderStyle.None;
@@ -25,12 +26,12 @@ class PlayerForm : Form
         Location = new Point(-32000, -32000);
         Size = new Size(320, 200);
         Load += async (s, e) => await InitAsync();
-        // WebView2 creates its audio session only when sound starts: re-apply the gain every 2 s
-        var t = new Timer { Interval = 2000 };
+        // Sessions appear asynchronously; the mixer moves both grouped sessions itself, this only catches up.
+        var t = new Timer { Interval = 250 };
         t.Tick += (s, e) =>
         {
             if (_gain < 0) return;
-            int n = SessionVolume.Apply(_gain);
+            int n = SessionVolume.Apply();
             if (n != _sessions) { _sessions = n; Program.Log("gain " + _gain + " -> " + n + " session(s)"); }
         };
         t.Start();
@@ -41,10 +42,10 @@ class PlayerForm : Form
 
     protected override bool ShowWithoutActivation => true;
 
-    // Windows remembers per-app mixer levels: give the shared WebView2 audio its full level back on exit.
+    // Restore the WebView2 session level that was present before the helper changed it.
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (_gain >= 0) SessionVolume.Apply(1f);
+        if (_gain >= 0) SessionVolume.Apply(true);
         base.OnFormClosing(e);
     }
 
@@ -90,7 +91,8 @@ class PlayerForm : Form
             if (m.Success && float.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var g))
             {
                 _gain = g;
-                Program.Log("gain " + g + " -> " + SessionVolume.Apply(_gain) + " session(s)");
+                SendToPage("{\"cmd\":\"volume\",\"value\":" + SessionVolume.WidgetVolume(g).ToString("0.######", System.Globalization.CultureInfo.InvariantCulture) + "}");
+                Program.Log("gain " + g + " -> " + SessionVolume.Apply() + " session(s)");
             }
             return;
         }
@@ -108,7 +110,10 @@ class PlayerForm : Form
         if (!progress) Program.Log("page> " + (json.Length > 150 ? json.Substring(0, 150) : json));
         if (json.Contains("\"ev\":\"hello\"")) FlushQueue();
         if (json.Contains("\"ev\":\"tracks\""))
+        {
+            Artwork.Queue(json);
             json = Sc.WithPlaylists(json, _titles != null ? await _titles : new string[0]);
+        }
         Program.ToMod(json);
     }
 

@@ -41,7 +41,8 @@ window.SCW = (function () {
   function toTracks(sounds) {
     return (sounds || []).map(function (s) {
       var title = s.title ? (api.clean(s.title) || s.title) : '';
-      return { title: title, user: api.clean((s.user && s.user.username) || ''), duration: s.duration || 0 };
+      return { title: title, user: api.clean((s.user && s.user.username) || ''), duration: s.duration || 0,
+               artwork: s.artwork_url || '' };
     });
   }
 
