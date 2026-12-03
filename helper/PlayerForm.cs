@@ -26,6 +26,8 @@ class PlayerForm : Form
         Location = new Point(-32000, -32000);
         Size = new Size(320, 200);
         Load += async (s, e) => await InitAsync();
+        // the helper lives in the game process: when the game quits, put the mixer back if the CLR gets the chance
+        AppDomain.CurrentDomain.ProcessExit += (s, e) => { if (_gain >= 0) SessionVolume.Apply(true); };
         // Sessions appear asynchronously; the mixer moves both grouped sessions itself, this only catches up.
         var t = new Timer { Interval = 250 };
         t.Tick += (s, e) =>
@@ -57,6 +59,12 @@ class PlayerForm : Form
             SessionVolume.BrowserPid = _wv.CoreWebView2.BrowserProcessId;
             _wv.CoreWebView2.WebMessageReceived += (s, e) => OnPage(e.TryGetWebMessageAsString());
             _wv.CoreWebView2.NavigateToString(Web.Page("player.html"));
+            if (Program.SignIn)
+            {
+                var cookies = await _wv.CoreWebView2.CookieManager.GetCookiesAsync("https://soundcloud.com");
+                if (!cookies.Any(c => c.Name == "oauth_token" && c.Value.Length > 0)) new SignInForm().Show();
+                else Program.Log("signin: already signed in");
+            }
         }
         catch (Exception ex)
         {

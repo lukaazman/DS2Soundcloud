@@ -63,10 +63,10 @@ jobs:
           ./tools/package.ps1 -Version $v
 
       - name: Helper selfcheck
-        shell: pwsh
+        shell: powershell # Windows PowerShell (.NET Framework) loads the net48 helper DLL
         run: |
-          $out = ./out/release/main/Ds2ScHelper/DS2SoundCloud.exe --selfcheck | Out-String
-          if ($out -notmatch 'SELFCHECK OK') { throw $out }
+          Add-Type -Path ./out/release/main/Ds2ScHelper/DS2SoundCloud.dll
+          if ([SelfCheck]::Run() -ne 0) { throw 'helper selfcheck failed' }
 
       - uses: actions/upload-artifact@v4
         with:

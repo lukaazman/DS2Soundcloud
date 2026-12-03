@@ -2,8 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
-// DS2SoundCloud.exe --selfcheck : offline assertions for link handling and config. Exit 0 = pass.
-static class SelfCheck
+// Offline assertions for link handling and config; [SelfCheck]::Run() returns 0 on pass (tests\verify_helper.ps1, CI).
+public static class SelfCheck
 {
     static readonly List<string> Failures = new List<string>();
 

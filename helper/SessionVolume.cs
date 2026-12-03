@@ -51,8 +51,7 @@ static class SessionVolume
         return map;
     }
 
-    // WebView2 shares one browser process per profile, so the audio process may sit under another
-    // DS2SoundCloud.exe (game and test at once). Any DS2SoundCloud ancestor counts.
+    // The WebView2 audio process sits under this helper's browser process, which the game (or a test) started.
     static bool IsOurs(uint pid, Dictionary<uint, uint> parents, uint self)
     {
         if (pid == GamePid && GamePid != 0) return false;

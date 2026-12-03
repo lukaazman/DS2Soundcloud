@@ -32,7 +32,7 @@ if (-not (Test-Path "$root\out\ffmpeg-lite\avcodec-63.dll")) { throw 'out\ffmpeg
 Copy-Item "$root\out\ds2_musicplayer.asi", "$root\out\*.dll" "$out\full\"
 Copy-Item "$root\out\ual\dinput8.dll" "$out\full\version.dll"
 Set-Content "$out\full\DS2SoundCloud-LICENSES.txt" $notices -Encoding UTF8
-foreach ($f in 'DS2SoundCloud.exe', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll') {
+foreach ($f in 'DS2SoundCloud.dll', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll') {
   Copy-Item "$root\out\helper\$f" "$out\full\Ds2ScHelper\"
 }
 

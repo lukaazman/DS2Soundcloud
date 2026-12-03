@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <OutputType>WinExe</OutputType>
+    <OutputType>Library</OutputType>
     <!-- .NET Framework 4.8 ships with Windows 10/11: users install nothing -->
     <TargetFramework>net48</TargetFramework>
     <LangVersion>latest</LangVersion>
@@ -10,7 +10,6 @@
     <Nullable>disable</Nullable>
     <AssemblyName>DS2SoundCloud</AssemblyName>
     <RootNamespace>DS2SoundCloud</RootNamespace>
-    <ApplicationManifest>app.manifest</ApplicationManifest>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <DebugType>none</DebugType>
   </PropertyGroup>
@@ -24,4 +23,8 @@
     <EmbeddedResource Include="player.html" LogicalName="player.html" />
     <EmbeddedResource Include="sc.js" LogicalName="sc.js" />
   </ItemGroup>
+  <!-- a library build leaves the native loader under runtimes\; the helper loads it from its own folder (Web.UseLoaderFrom) -->
+  <Target Name="CopyWebView2Loader" AfterTargets="Build">
+    <Copy SourceFiles="$(OutDir)runtimes\win-x64\native\WebView2Loader.dll" DestinationFolder="$(OutDir)" />
+  </Target>
 </Project>

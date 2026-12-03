@@ -108,7 +108,7 @@ int main() {
     sm[2].p = 1; sm[2].title = "";   sm[2].durationMs = 0;      // unavailable track
     std::string body = ScStatusText(st, sm);
     CHECK(body == "Mix A: 1 track\n"
-                  "B: 1 track, 1 plays as a 30 s preview. Sign in to hear Go+ tracks in full: run Ds2ScHelper\\DS2SoundCloud.exe\n"
+                  "B: 1 track, 1 plays as a 30 s preview. Sign in to hear Go+ tracks in full: add a line signin to soundcloud.txt and restart the game\n"
                   "https://soundcloud.com/c: could not load. Check that the link is public and opens in a browser.\n");
 
     // Gain follows the game's RTPC curve points (values worked out by hand from the bank, not from the code).
@@ -145,9 +145,10 @@ int main() {
     CHECK(ScNormalizeUrl("https://on.soundcloud.com/Ab12") == "https://on.soundcloud.com/Ab12");
     CHECK(ScNormalizeUrl("https://example.com/a").empty() && ScNormalizeUrl("https://soundcloud.com").empty());
     FILE* cf = fopen("..\\obj\\cfgtest\\sd_music\\soundcloud.txt", "wb");
-    fputs("https://soundcloud.com/a/sets/b?si=1\nhttps://soundcloud.com/a/sets/b?si=2\nhttps://example.com/x\n", cf); fclose(cf);
+    fputs("https://soundcloud.com/a/sets/b?si=1\nhttps://soundcloud.com/a/sets/b?si=2\nhttps://example.com/x\n  SignIn \n", cf); fclose(cf);
     g_scUrls.clear(); ScLoadConfig();
     CHECK(g_scUrls.size() == 1 && g_scUrls[0] == "https://soundcloud.com/a/sets/b");
+    CHECK(g_scSignIn);                              // "signin" line opens the sign-in window, it is not a link
 
     // review fix: a playlist that changed since the cache still plays the track the Walkman shows
     g_scMeta.clear(); g_scFresh.clear();

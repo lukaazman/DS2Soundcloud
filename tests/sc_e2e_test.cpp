@@ -1,6 +1,6 @@
 // End-to-end check of src/sc_bridge.inc against the real helper (no game needed):
 // first-run fetch -> track list -> play track 0 -> pause. Needs network + WebView2.
-// Usage: sc_e2e_test.exe <fakeGameDir> <url> [url2]   (fakeGameDir must contain Ds2ScHelper\Ds2ScHelper.exe)
+// Usage: sc_e2e_test.exe <fakeGameDir> <url> [url2]   (fakeGameDir must contain Ds2ScHelper\DS2SoundCloud.dll)
 #define SC_ALLOW_ANY_HOST
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -61,6 +61,7 @@ int main(int argc, char** argv) {
     printf("groups: first=\"%s\" last=\"%s\" (p=%d) titles=%zu\n", g_tracks.front().artist.c_str(),
            g_tracks.back().artist.c_str(), lastP, g_scPlaylistTitles.size());
     if (argc > 3 && lastP != 1) { printf("FAIL: second playlist missing\n"); return 1; }
+    if (g_scPlaylistTitles.empty() || g_scPlaylistTitles[0].empty()) { printf("FAIL: playlist titles missing\n"); return 1; } // oEmbed over HTTPS
     ScPlayTrack(lastP, 0);
     Sleep(6000);
     ScPause();
@@ -91,7 +92,7 @@ int main(int argc, char** argv) {
     printf("artwork: %zu urls, %zu cached images\n", artUrls, cachedArt);
     if (!artUrls || !cachedArt) { printf("FAIL: artwork not downloaded\n"); return 1; }
     printf("connected=%d playing=%d\n", (int)g_scConnected, (int)g_scPlaying);
-    // closing the pipe must make the helper exit by itself
+    // closing the pipe must stop the helper (it runs in this process, as in the game)
     CloseHandle(g_scPipe);
     Sleep(3000);
     PlaySoundA(nullptr, nullptr, 0);

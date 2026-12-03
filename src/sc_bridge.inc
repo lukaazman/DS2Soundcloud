@@ -2,8 +2,8 @@
 //
 // <gameDir>\sd_music\soundcloud.txt : one SoundCloud URL per line (playlist, profile or track),
 //                                      optional "volume=NN" (percent of the matched level, default 100), # comments.
-// A helper exe (<gameDir>\Ds2ScHelper\DS2SoundCloud.exe, WebView2 + official SoundCloud widget)
-// does the streaming. Each SoundCloud track becomes a normal custom Walkman entry whose Wwise media is a
+// A helper (<gameDir>\Ds2ScHelper\DS2SoundCloud.dll, WebView2 + official SoundCloud widget), loaded into
+// the game through the .NET Framework 4.8 CLR, does the streaming. Each SoundCloud track becomes a normal custom Walkman entry whose Wwise media is a
 // tiny silent PCM WEM of the exact length. When the game starts that entry we tell the helper to play
 // the real track; when the Wwise voice stops or stalls we pause the helper.
 //
@@ -12,6 +12,8 @@
 
 #include <atomic>
 #include <mutex>
+#include <metahost.h>
+#pragma comment(lib, "mscoree.lib")
 
 static wchar_t SC_PIPE[64] = L"\\\\.\\pipe\\ds2sc"; // becomes \\.\pipe\ds2sc_<pid> in ScAddTracks
 static const uint32_t SC_SILENT_RATE = 8000; // silent WEM sample rate, stereo 16-bit = 32 KB/s
@@ -26,7 +28,8 @@ static std::atomic<int>  g_scHelperPos{-1};      // last widget position reporte
 static std::atomic<bool> g_scFetchDone{false};
 static std::vector<std::string> g_scUrls;
 static std::vector<std::string> g_scPlaylistTitles; // index = playlist p
-static int g_scVolume = 100;                     // volume= trim, applied on top of the Walkman slider
+static bool g_scSignIn = false;                  // "signin" line: open the SoundCloud sign-in window (Go+)
+static int g_scVolume = 100;                    // volume= trim, applied on top of the Walkman slider
 static std::atomic<float> g_scGameVolume{100.f}; // Walkman volume slider (RTPC, 0-100)
 static std::atomic<float> g_scMasterVolume{100.f}; // Options > Audio > Master Volume (RTPC, 0-100)
 static const uint32_t SC_MASTER_VOLUME_RTPC = 3284068560u;  // set at load with the menu value (17 seen for 17)
@@ -191,7 +194,8 @@ static void ScLoadConfig() {
             fputs("# SoundCloud links for the DS2 Walkman. One link per line: playlist, profile or track.\r\n"
                   "# Restart the game after editing. Results are in soundcloud_status.txt.\r\n"
                   "# Master Volume and the Walkman volume slider control these tracks.\r\n"
-                  "# Optional: volume=50 makes them quieter, volume=200 louder (default 100).\r\n", f);
+                  "# Optional: volume=50 makes them quieter, volume=200 louder (default 100).\r\n"
+                  "# Go+: add a line signin to open the SoundCloud sign-in window at game start.\r\n", f);
             fclose(f);
         }
         return;
@@ -203,6 +207,7 @@ static void ScLoadConfig() {
         char* p = line; while (*p == ' ' || *p == '\t') p++;
         if (!*p || *p == '#') continue;
         if (_strnicmp(p, "volume=", 7) == 0) { { int v = atoi(p + 7); g_scVolume = v < 0 ? 0 : (v > 400 ? 400 : v); } continue; }
+        if (_stricmp(p, "signin") == 0) { g_scSignIn = true; continue; }
         std::string u = ScNormalizeUrl(p);
         if (!u.empty() && std::find(g_scUrls.begin(), g_scUrls.end(), u) == g_scUrls.end())
             g_scUrls.push_back(u);
@@ -373,26 +378,39 @@ static void ScEventLoop() {
     Log("[SC] helper pipe closed\n");
 }
 
+// Runs Program.Start(arg) of the helper DLL in the game's default AppDomain (.NET Framework 4.8 CLR).
+static bool ScStartHelper(const wchar_t* dll, const wchar_t* arg) {
+    ICLRMetaHost* meta = nullptr; ICLRRuntimeInfo* info = nullptr; ICLRRuntimeHost* host = nullptr;
+    DWORD ret = 1;
+    HRESULT hr = CLRCreateInstance(CLSID_CLRMetaHost, IID_PPV_ARGS(&meta));
+    if (SUCCEEDED(hr)) hr = meta->GetRuntime(L"v4.0.30319", IID_PPV_ARGS(&info));
+    if (SUCCEEDED(hr)) hr = info->GetInterface(CLSID_CLRRuntimeHost, IID_PPV_ARGS(&host));
+    if (SUCCEEDED(hr)) hr = host->Start();
+    if (SUCCEEDED(hr)) hr = host->ExecuteInDefaultAppDomain(dll, L"Program", L"Start", arg, &ret);
+    if (FAILED(hr)) Log("[SC] helper load failed: 0x%08lX\n", (unsigned long)hr);
+    if (host) host->Release();
+    if (info) info->Release();
+    if (meta) meta->Release();
+    return SUCCEEDED(hr) && ret == 0;
+}
+
 static bool ScLaunchAndConnect() {
-    char exe[MAX_PATH];
-    snprintf(exe, MAX_PATH, "%s\\Ds2ScHelper\\DS2SoundCloud.exe", g_gameDir);
-    if (GetFileAttributesA(exe) == INVALID_FILE_ATTRIBUTES) {
-        Log("[SC] helper not found: %s\n", exe);
+    char dll[MAX_PATH];
+    snprintf(dll, MAX_PATH, "%s\\Ds2ScHelper\\DS2SoundCloud.dll", g_gameDir);
+    if (GetFileAttributesA(dll) == INVALID_FILE_ATTRIBUTES) {
+        Log("[SC] helper not found: %s\n", dll);
         ScWriteStatus("SoundCloud cannot play: the Ds2ScHelper folder is missing next to DS2.exe. Reinstall the mod.");
         g_scFetchDone = true;
         return false;
     }
-    wchar_t wexe[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, exe, -1, wexe, MAX_PATH);
-    wchar_t cmd[MAX_PATH + 64]; swprintf(cmd, MAX_PATH + 64, L"\"%s\" --pipe ds2sc_%lu", wexe, GetCurrentProcessId());
+    wchar_t wdll[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, dll, -1, wdll, MAX_PATH);
+    wchar_t arg[64]; swprintf(arg, 64, L"ds2sc_%lu%s", GetCurrentProcessId(), g_scSignIn ? L" signin" : L"");
     swprintf(SC_PIPE, 64, L"\\\\.\\pipe\\ds2sc_%lu", GetCurrentProcessId());
-    STARTUPINFOW si = { sizeof(si) }; PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        Log("[SC] CreateProcess failed: %lu\n", GetLastError());
-        ScWriteStatus("SoundCloud cannot play: Ds2ScHelper\\DS2SoundCloud.exe did not start. An antivirus may be blocking it.");
+    if (!ScStartHelper(wdll, arg)) {
+        ScWriteStatus("SoundCloud cannot play: the SoundCloud helper did not start. Check that .NET Framework 4.8 is installed.");
         g_scFetchDone = true;
         return false;
     }
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     for (int i = 0; i < 100; i++) { // up to ~20 s
         g_scPipe = CreateFileW(SC_PIPE, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                               FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
@@ -531,7 +549,7 @@ static std::string ScStatusText(const std::vector<std::string>& titles, const st
         out += name + ": " + std::to_string(count) + (count == 1 ? " track" : " tracks");
         if (previews)
             out += ", " + std::to_string(previews) + (previews == 1 ? " plays as a 30 s preview" : " play as 30 s previews") +
-                   ". Sign in to hear Go+ tracks in full: run Ds2ScHelper\\DS2SoundCloud.exe";
+                   ". Sign in to hear Go+ tracks in full: add a line signin to soundcloud.txt and restart the game";
         out += "\n";
     }
     return out;

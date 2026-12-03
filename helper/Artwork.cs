@@ -49,7 +49,7 @@ static class Artwork
         await Slots.WaitAsync().ConfigureAwait(false);
         try
         {
-            string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "sd_music", ".cache", "scart");
+            string dir = Path.Combine(Program.Dir, "..", "sd_music", ".cache", "scart");
             Directory.CreateDirectory(dir);
             string path = Path.Combine(dir, Key(url) + ".img");
             if (File.Exists(path)) return;

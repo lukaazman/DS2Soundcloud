@@ -5,8 +5,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Microsoft.Web.WebView2.Core;
 
-// WebView2 environment shared by setup and game mode. Same folder and same options in both,
-// so the two can run at the same time (WebView2 refuses a shared folder with different options).
+// WebView2 environment shared by the player and the sign-in window (same folder and options, so they share cookies).
 static class Web
 {
     public static readonly string UserData = Path.Combine(
@@ -15,6 +14,9 @@ static class Web
     public static Task<CoreWebView2Environment> CreateEnvAsync() =>
         CoreWebView2Environment.CreateAsync(null, UserData,
             new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required"));
+
+    // WebView2 looks for WebView2Loader.dll next to the game's exe unless told where it is
+    public static void UseLoaderFrom(string dir) => CoreWebView2Environment.SetLoaderDllFolderPath(dir);
 
     public static bool RuntimeInstalled()
     {

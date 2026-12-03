@@ -4,7 +4,8 @@ using System.Linq;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.WinForms;
 
-// SoundCloud sign-in in the WebView2 profile the game also uses. Only Go+ tracks need it.
+// SoundCloud sign-in in the WebView2 profile the player uses. Only Go+ tracks need it.
+// Opened at game start when soundcloud.txt has a "signin" line and nobody is signed in yet.
 class SignInForm : Form
 {
     readonly WebView2 _wv = new WebView2 { Dock = DockStyle.Fill };
@@ -15,6 +16,7 @@ class SignInForm : Form
         Size = new Size(980, 760);
         MinimumSize = new Size(600, 500);
         StartPosition = FormStartPosition.CenterScreen;
+        TopMost = true; // opens while the game is in front
         Controls.Add(_wv);
         Load += async (s, e) =>
         {
@@ -33,7 +35,7 @@ class SignInForm : Form
                 var cookies = await _wv.CoreWebView2.CookieManager.GetCookiesAsync("https://soundcloud.com");
                 if (cookies.Any(c => c.Name == "oauth_token" && c.Value.Length > 0))
                 {
-                    MessageBox.Show(this, "Signed in. You can close this window and start the game.", Text);
+                    MessageBox.Show(this, "Signed in. Restart the game to hear Go+ tracks in full.", Text);
                     Close();
                 }
             };

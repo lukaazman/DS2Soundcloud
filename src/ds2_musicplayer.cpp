@@ -5406,7 +5406,11 @@ static DWORD WINAPI InitThread(LPVOID) {
                 EnumCtx* c = (EnumCtx*)lp;
                 DWORD pid = 0;
                 GetWindowThreadProcessId(h, &pid);
-                if (pid == c->pid && IsWindowVisible(h) && GetWindow(h, GW_OWNER) == nullptr) {
+                char cls[32] = {};
+                GetClassNameA(h, cls, sizeof(cls));
+                // the SoundCloud helper's WinForms windows live in this process too: watch the game's window only
+                if (pid == c->pid && IsWindowVisible(h) && GetWindow(h, GW_OWNER) == nullptr &&
+                    strncmp(cls, "WindowsForms", 12) != 0) {
                     c->found = h;
                     return FALSE;
                 }

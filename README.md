@@ -42,14 +42,14 @@ SoundCloud tracks follow Master Volume (Options > Audio Settings) and the music 
 
 ## Go+ tracks
 
-Signed out, Go+ tracks play as 30 second previews. Run `Ds2ScHelper\DS2SoundCloud.exe`, sign in with a Go+ account, then start the game.
+Signed out, Go+ tracks play as 30 second previews. Add a line `signin` to `soundcloud.txt` and start the game: a SoundCloud sign-in window opens. Sign in with a Go+ account, then restart the game. The window stays closed once you are signed in.
 
 ## How it works
 
-- At launch the mod reads `soundcloud.txt` and starts `Ds2ScHelper\DS2SoundCloud.exe`, a small WebView2 app that hosts SoundCloud's widget.
+- At launch the mod reads `soundcloud.txt` and loads `Ds2ScHelper\DS2SoundCloud.dll` into the game through .NET Framework 4.8. It hosts SoundCloud's widget in a hidden WebView2 window. There is no separate program.
 - Each SoundCloud track becomes a normal music player entry, backed by a silent audio file of the right length. The game plays the silence; the helper plays the music.
 - A named pipe connects the two. When you pick a track the mod sends play, and pause, resume and position follow the game's player. A hook on the game's volume settings sets the helper's level.
-- Track titles and lengths are cached in `sd_music\.cache`, so the list is there at launch. The helper exits with the game.
+- Track titles and lengths are cached in `sd_music\.cache`, so the list is there at launch. The helper stops with the game.
 
 ## Limits
 
@@ -61,7 +61,6 @@ Signed out, Go+ tracks play as 30 second previews. Run `Ds2ScHelper\DS2SoundClou
 
 - No SoundCloud tracks: read `sd_music\soundcloud_status.txt`. Check that `Ds2ScHelper` sits next to `DS2.exe`.
 - Tracks show but stay silent: look for `[SC]` lines in `ds2_musicplayer.DS2.log` (game folder) and in `Ds2ScHelper\helper.log`.
-- "Windows protected your PC" when you start `DS2SoundCloud.exe` yourself: the files are not code-signed, so SmartScreen does not know the publisher. Click More info > Run anyway. The source code is on [GitHub](https://github.com/lukaazman/DS2Soundcloud), and the release zips are built from it by GitHub Actions.
 
 ## Uninstall
 

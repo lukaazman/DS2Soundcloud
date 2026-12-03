@@ -1,51 +1,66 @@
 using System;
 using System.IO;
 using System.IO.Pipes;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-// DS2SoundCloud.exe
-//   (no args)         SoundCloud sign-in window (only needed for Go+ tracks)
-//   --pipe <name>     game mode: hidden player driven by the mod over a named pipe
-//   --selfcheck       offline assertions, prints SELFCHECK OK
+// DS2SoundCloud.dll, loaded into the game by ds2_musicplayer.asi through the .NET Framework 4.8 CLR.
+// Program.Start("ds2sc_<pid>[ signin]") runs a hidden player (official SoundCloud widget in WebView2) on its own
+// UI thread and serves the mod over a named pipe; "signin" also opens the SoundCloud sign-in window (Go+ tracks).
 // Pipe protocol: one JSON object per line, UTF-8.
 //   mod -> helper: load {urls}, play {p,index}, resume, pause, gain {value 0-1}, sync {pos}
 //   helper -> mod: tracks {playlists,tracks}, play, pause, finish, progress {pos}, error {msg}
-static class Program
+public static class Program
 {
     public static string InitError; // WebView2 failure, reported when the mod connects
+    public static bool SignIn;      // open the sign-in window if not signed in yet
+    public static readonly string Dir = Path.GetDirectoryName(typeof(Program).Assembly.Location);
     static StreamWriter _pipeOut;
     static readonly object PipeLock = new object();
     static PlayerForm _player;
-    static readonly string LogPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "helper.log");
+    static readonly string LogPath = Path.Combine(Dir, "helper.log");
 
     public static void Log(string s)
     {
         try { File.AppendAllText(LogPath, DateTime.Now.ToString("HH:mm:ss.fff") + " " + s + "\n"); } catch { }
     }
 
-    [STAThread]
-    static int Main(string[] args)
+    // CLR host entry point (ICLRRuntimeHost::ExecuteInDefaultAppDomain): returns at once, the player runs on its own thread.
+    public static int Start(string arg)
     {
-        string pipe = null;
-        for (int i = 0; i < args.Length; i++)
+        // the default AppDomain probes the game folder: resolve WebView2 assemblies from this folder
+        AppDomain.CurrentDomain.AssemblyResolve += (s, e) =>
         {
-            if (args[i] == "--selfcheck") return SelfCheck.Run();
-            if (args[i] == "--pipe" && i + 1 < args.Length) pipe = args[++i];
-        }
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        if (pipe == null)
-        {
-            Application.Run(new SignInForm());
-            return 0;
-        }
-        uint.TryParse(pipe.Substring(pipe.LastIndexOf('_') + 1), out uint gamePid);
-        _player = new PlayerForm(gamePid);
-        new Thread(() => PipeServer(pipe)) { IsBackground = true }.Start();
-        Application.Run(_player);
+            string path = Path.Combine(Dir, new AssemblyName(e.Name).Name + ".dll");
+            return File.Exists(path) ? Assembly.LoadFrom(path) : null;
+        };
+        // a native host has no 4.8 target framework, so HttpClient would default to TLS 1.0 and fail on SoundCloud
+        System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+        var parts = (arg ?? "").Split(' ');
+        SignIn = Array.IndexOf(parts, "signin") > 0;
+        var ui = new Thread(() => Run(parts[0])) { IsBackground = true, Name = "DS2SoundCloud UI" };
+        ui.SetApartmentState(ApartmentState.STA);
+        ui.Start();
         return 0;
+    }
+
+    static void Run(string pipe)
+    {
+        try
+        {
+            // an exception here runs inside the game: log it instead of taking the game down
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (s, e) => Log("error: " + e.Exception);
+            Web.UseLoaderFrom(Dir);
+            Application.EnableVisualStyles();
+            uint.TryParse(pipe.Substring(pipe.LastIndexOf('_') + 1), out uint gamePid);
+            _player = new PlayerForm(gamePid);
+            new Thread(() => PipeServer(pipe)) { IsBackground = true }.Start();
+            Application.Run(_player);
+        }
+        catch (Exception ex) { Log("helper stopped: " + ex); }
     }
 
     // player page -> mod
@@ -57,46 +72,33 @@ static class Program
         }
     }
 
-    // pipe name is ds2sc_<game pid>: quit if the game is gone (it may die before it connects)
-    static void WatchGame(string name)
-    {
-        if (!int.TryParse(name.Substring(name.LastIndexOf('_') + 1), out int pid)) return;
-        new Thread(() =>
-        {
-            while (true)
-            {
-                Thread.Sleep(5000);
-                try { if (System.Diagnostics.Process.GetProcessById(pid).HasExited) break; } catch (ArgumentException) { break; }
-            }
-            Log("game process gone, exiting");
-            _player.BeginInvoke(new Action(Application.Exit));
-        }) { IsBackground = true }.Start();
-    }
-
     static void PipeServer(string name)
     {
-        // only this Windows user (the game) may connect
-        var security = new PipeSecurity();
-        security.AddAccessRule(new PipeAccessRule(System.Security.Principal.WindowsIdentity.GetCurrent().User, PipeAccessRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
-        using (var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security))
+        try
         {
-            WatchGame(name);
-            server.WaitForConnection();
-            Log("mod connected");
-            var enc = new UTF8Encoding(false);
-            var reader = new StreamReader(server, enc);
-            lock (PipeLock) _pipeOut = new StreamWriter(server, enc) { AutoFlush = true };
-            if (InitError != null) ToMod(InitError);
-            string read;
-            while ((read = reader.ReadLine()) != null)
+            // only this Windows user (the game) may connect
+            var security = new PipeSecurity();
+            security.AddAccessRule(new PipeAccessRule(System.Security.Principal.WindowsIdentity.GetCurrent().User, PipeAccessRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+            using (var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security))
             {
-                var line = read; // own copy per message: the lambda runs later on the UI thread
-                _player.BeginInvoke(new Action(() => _player.FromMod(line)));
+                server.WaitForConnection();
+                Log("mod connected");
+                var enc = new UTF8Encoding(false);
+                var reader = new StreamReader(server, enc);
+                lock (PipeLock) _pipeOut = new StreamWriter(server, enc) { AutoFlush = true };
+                if (InitError != null) ToMod(InitError);
+                string read;
+                while ((read = reader.ReadLine()) != null)
+                {
+                    var line = read; // own copy per message: the lambda runs later on the UI thread
+                    _player.BeginInvoke(new Action(() => _player.FromMod(line)));
+                }
+                Log("mod disconnected");
+                lock (PipeLock) _pipeOut = null;
             }
-            Log("mod disconnected");
-            lock (PipeLock) _pipeOut = null;
+            // the mod closed the pipe: stop the player
+            _player.BeginInvoke(new Action(Application.Exit));
         }
-        // game closed or crashed: quit so the helper never lingers
-        _player.BeginInvoke(new Action(Application.Exit));
+        catch (Exception ex) { Log("pipe stopped: " + ex.Message); }
     }
 }
