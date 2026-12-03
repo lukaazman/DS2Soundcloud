@@ -459,8 +459,6 @@ struct CustomTrack {
 static std::vector<CustomTrack> g_tracks;
 static bool g_injected = false;
 
-static size_t GetTrackCount() { return g_tracks.size(); }
-
 char g_gameDir[MAX_PATH] = {};
 static uintptr_t g_gameBase = 0;
 static std::vector<uint32_t> g_borrowedWwiseIds;
@@ -470,10 +468,6 @@ typedef uint32_t (__cdecl* GetIDFromStringFn)(const char* name);
 static GetIDFromStringFn g_getIDFromString = nullptr;
 
 // forward declarations for HW breakpoint system used in InjectCustomTracks
-static volatile uintptr_t g_watchAddrs[8] = {};
-static volatile int g_watchCount = 0;
-static LONG CALLBACK MusicVEH(PEXCEPTION_POINTERS ep);
-static void InstallHwBreakpoints();
 
 // forward declarations for Wwise bank loading
 typedef int32_t (__cdecl* LoadBankMemoryFn)(const void* bankData, uint32_t bankSize, uint32_t* outBankId);
@@ -484,17 +478,12 @@ static uint32_t g_capturedBankSize = 0;
 static uint32_t g_capturedBankCount = 0;
 static uint8_t* g_audioBank = nullptr;
 static uint32_t g_audioBankSize = 0;
-static uint8_t* BuildExtendedBank(int numTracks, uint32_t* outSize, uint32_t newBankId);
 static const uint8_t* FindHircItemById(const uint8_t* bank, uint32_t bankSize,
                                         uint8_t wantType, uint32_t wantUlId,
                                         uint32_t* outBodySize);
 // Diagnostic dump of the music engine singleton (defined later in file).
 // Used to map the struct layout for the push-past-100 investigation.
 static void DumpMusicEngineSingleton(const char* tag);
-// Hot-path safe wrapper - dumps once on first non-null observation of the
-// singleton, then once per 5s. Wraps the singleton deref in SEH so it's safe
-// to call from any thread.
-static void MaybeDumpSingleton(const char* tag);
 
 // Cap extension: hook the music engine ctor to allocate a larger buffer
 // and patch the 100-cap immediates / table-end markers to widen the slot
@@ -502,14 +491,12 @@ static void MaybeDumpSingleton(const char* tag);
 // until proven safe.
 typedef void* (__cdecl* MusicCtorFn)(void* arg1);
 typedef void* (__cdecl* DecimaAllocFn)(size_t sz);
-typedef void  (__cdecl* MusicBucketFillFn)(void* singleton);
 typedef int64_t (__cdecl* DestructorRouterFn)(void* arg1, uint8_t arg2);  // sub_1400ba3c0
 typedef void  (__cdecl* SlotPopulatorFn)(void* singleton);                // sub_140c10c50
 typedef int64_t (__cdecl* SaveMusicFn)(void* arg1, void* arg2, uint8_t arg3); // sub_140714000
 typedef void  (__cdecl* QueueSetupFn)(void* singleton);                   // sub_140c11ee0
 typedef void* (__cdecl* ArrayGrowFn)(void* arrStruct, int32_t newCount);  // sub_1400ae140
 static MusicCtorFn       g_origMusicCtor    = nullptr;
-static MusicBucketFillFn g_origBucketFill   = nullptr;
 static DecimaAllocFn     g_decimaAlloc      = nullptr;  // sub_1400a18a0 (jemalloc-backed)
 static DestructorRouterFn g_origDtorRouter  = nullptr;  // sub_1400ba3c0
 static SlotPopulatorFn   g_origSlotPopulator = nullptr; // sub_140c10c50
@@ -542,12 +529,10 @@ constexpr uint32_t kFirstTableExtSize = 0x960;    // 100 * 24
 constexpr uint32_t kOldCap            = 100;
 constexpr uint32_t kNewCap            = 200;
 static void* __cdecl Hook_MusicCtor(void* origBuf);
-static void  __cdecl Hook_BucketFill_SwallowCrash(void* singleton);
 static int64_t __cdecl Hook_DtorRouter(void* arg1, uint8_t arg2);
 static void  __cdecl Hook_SlotPopulator(void* singleton);
 static int64_t __cdecl Hook_SaveMusic(void* arg1, void* arg2, uint8_t arg3);
 static void  __cdecl Hook_QueueSetup(void* singleton);
-static bool PatchByte(void* addr, uint8_t newByte, const char* what);
 static bool PatchU32(void* addr, uint32_t newVal, const char* what);
 // Relocate the slot table from its baked-in offset +0x1970 to +0x4000
 // (in the slack region of our 0x6000 buffer). 200 entries x 24 bytes = 0x12C0
@@ -596,17 +581,12 @@ static uint32_t g_realEventSize = 0;
 // music-engine templates (HIRC types 0x0A=Segment, 0x0B=Track, 0x0D=RanSeqCntr)
 static uint8_t g_realMusicTrackBody[4096] = {};
 static uint32_t g_realMusicTrackSize = 0;
-static uint32_t g_realMusicTrackSourceBankId = 0;
 static uint8_t g_realMusicSegmentBody[4096] = {};
 static uint32_t g_realMusicSegmentSize = 0;
-static uint32_t g_realMusicSegmentSourceBankId = 0;
 static uint8_t g_realMusicRanSeqBody[8192] = {};
 static uint32_t g_realMusicRanSeqSize = 0;
-static uint32_t g_realMusicRanSeqSourceBankId = 0;
 // real WEM data extracted from a bank's DATA chunk for testing
 static uint8_t* g_realWem = nullptr;
-static uint32_t g_realWemSize = 0;
-static uint32_t g_realWemSourceId = 0;
 
 // SetMedia forward decl
 struct AkSourceSettings {
@@ -650,24 +630,16 @@ static void ReadAudioTags(CustomTrack& t);
 // pointer to the DSMusicPlayerSystemResource captured at OnFinishLoadGroup.
 // declared early so MusicEventListener can write it before the resolver hook
 // (defined later in the file) reads it.
-static void* g_pSysResource = nullptr;
 // pointer to DSUICatalogueImageResource, captured the same way, used by the
 // (experimental, off by default) custom jacket slot borrowing below. This is
 // NOT DSUIInstallMenuDataSourceResource - r2 against the real DS2.exe shows
 // forward decl - actual definition is later in the file
 static void* SafeReadPtr(void* base, size_t off);
 static bool SafeReadBytes(void* dst, const void* src, size_t n);
-static volatile uint32_t g_lastCustomEventId;
-static volatile uint64_t g_lastCustomGameObj;
-static void*             g_lastCustomCallback;
-static uint32_t          g_lastCustomFlags;
 static volatile uint32_t g_lastCustomPlayingId;
-static volatile bool     g_engineSuspended;
 // wallclock-based playback position tracking for alt-tab resume.
 // Wwise's GetSourcePlayPosition returns 0 for our custom voices, so we
 // approximate by counting wall time since the PostEvent fired.
-static LARGE_INTEGER     g_lastCustomPostTick = {};
-static volatile int32_t  g_lastCustomPositionMs = 0;
 typedef int32_t (__cdecl* SeekOnEventFn)(uint32_t eventId, uint64_t gameObjId,
     int32_t positionMs, bool seekToNearestMarker, uint32_t playingId);
 static SeekOnEventFn g_seekOnEvent = nullptr;
@@ -1086,28 +1058,6 @@ static bool DecodeAudioFromBuffer(const char* ext,
     return DecodeAudioViaFFmpeg(fileData, outSamples, outSampleRate);
 }
 
-// Legacy wrapper: used for the ConvertWavToWem path which always has an
-// ASCII wemPath. Kept separate from DecodeAudioFromBuffer.
-static bool DecodeAudioNative(const char* path,
-                               std::vector<int16_t>& outSamples,
-                               uint32_t* outSampleRate) {
-    const char* dot = strrchr(path, '.');
-    if (!dot) return false;
-    char ext[16]; size_t i = 0;
-    for (const char* p = dot + 1; *p && i < sizeof(ext) - 1; p++, i++)
-        ext[i] = (char)tolower((unsigned char)*p);
-    ext[i] = 0;
-    // Read file via ANSI path (wemPath is always ASCII-safe)
-    FILE* f = fopen(path, "rb");
-    if (!f) return false;
-    fseek(f, 0, SEEK_END); long fsz = ftell(f); fseek(f, 0, SEEK_SET);
-    if (fsz <= 0) { fclose(f); return false; }
-    std::vector<uint8_t> buf((size_t)fsz);
-    if (fread(buf.data(), 1, fsz, f) != (size_t)fsz) { fclose(f); return false; }
-    fclose(f);
-    return DecodeAudioFromBuffer(ext, buf, outSamples, outSampleRate);
-}
-
 // Compute integrated RMS over interleaved int16 samples and return dBFS.
 // Used as a cheap stand-in for true LUFS (BS.1770 K-weighting omitted) - good
 // enough for "make every track sit at roughly the same listening volume".
@@ -1235,25 +1185,6 @@ static bool WritePcmWemFile(const char* path, const int16_t* samples,
     size_t wrote = fwrite(samples, 1, dataBytes, f);
     fclose(f);
     return wrote == dataBytes;
-}
-
-// Read an existing PCM WEM (or any RIFF/WAVE) just enough to compute its
-// playback duration in seconds. Returns 0 on failure.
-static uint16_t ReadWavOrWemDurationSec(const char* path) {
-    drwav wv = {};
-    if (!drwav_init_file(&wv, path, nullptr)) return 0;
-    uint32_t rate = wv.sampleRate;
-    uint64_t frames = wv.totalPCMFrameCount;
-    drwav_uninit(&wv);
-    if (rate == 0) return 0;
-    return (uint16_t)(frames / rate);
-}
-
-// SEH-wrapped memcpy used when copying from foreign memory that might span a
-// page boundary into garbage. Returns true on full copy, false on partial fault.
-static bool SafeMemcpy(void* dst, const void* src, size_t n) {
-    __try { memcpy(dst, src, n); return true; }
-    __except(1) { return false; }
 }
 
 // Read up to `n` bytes from `src` into `dst`. SEH-protected so it's callable
@@ -1955,34 +1886,6 @@ static void* CreateLocalizedText(const char* text, void* vtabSrc) {
     return obj;
 }
 
-static void* CreateArtist(uint32_t id, const char* name,
-                           void* artistVtab, void* textVtab) {
-    auto obj = (uint8_t*)AllocObj(0x40);
-    if (!obj) return nullptr;
-    SetObjBase(obj, artistVtab);
-
-    *(uint32_t*)(obj + 0x20) = id;                          // ArtistId
-    *(int16_t*)(obj + 0x24)  = (int16_t)9999;               // MenuDisplayPriority
-    *(void**)(obj + 0x28) = CreateLocalizedText(name, textVtab); // ArtistNameText
-    return obj;
-}
-
-static void* CreateAlbum(const char* title, const char* artistName, void* artistRes,
-                          void* albumVtab, void* textVtab) {
-    auto obj = (uint8_t*)AllocObj(0x60);
-    if (!obj) return nullptr;
-    SetObjBase(obj, albumVtab);
-
-    *(int16_t*)(obj + 0x20) = (int16_t)9999;
-    *(void**)(obj + 0x28) = CreateLocalizedText(title, textVtab);       // TitleText
-    *(void**)(obj + 0x30) = CreateLocalizedText(artistName, textVtab);  // ArtistNameText
-    *(void**)(obj + 0x38) = CreateLocalizedText(artistName, textVtab);  // CreditNameText
-    *(void**)(obj + 0x40) = CreateLocalizedText(artistName, textVtab);  // ArtistNameTextForTelop
-    *(void**)(obj + 0x48) = CreateLocalizedText(artistName, textVtab);  // CreditNameTextForTelop
-    *(void**)(obj + 0x50) = artistRes;                                  // ArtistResource
-    return obj;
-}
-
 // Clone a real track and override specific fields.
 // This inherits all unknown fields (streaming group ID, type pointers, etc.)
 // that the UI checks for visibility.
@@ -2022,21 +1925,6 @@ static void* CloneTrack(void* sourceTrack, uint32_t trackId, uint16_t seconds,
 // Track injection into DSMusicPlayerSystemResource
 // ============================================================
 
-
-// SEH-safe walker that patches the WwiseID field at
-// Track+0xB0 -> +0x1D0 -> +0x218 -> +0x48 -> +0x308
-static bool PatchCustomWwiseId(void* tr, uint32_t newId, uint32_t* outOldId) {
-    __try {
-        void* p1 = *(void**)((uint8_t*)tr + 0xB0);    if (!p1) return false;
-        void* p2 = *(void**)((uint8_t*)p1 + 0x1D0);   if (!p2) return false;
-        void* p3 = *(void**)((uint8_t*)p2 + 0x218);   if (!p3) return false;
-        void* p4 = *(void**)((uint8_t*)p3 + 0x48);    if (!p4) return false;
-        uint32_t* fld = (uint32_t*)((uint8_t*)p4 + 0x308);
-        if (outOldId) *outOldId = *fld;
-        *fld = newId;
-        return true;
-    } __except(1) { return false; }
-}
 
 // Decima schema offsets (from types.json - authoritative).
 // Used for the deep-clone path so our custom tracks don't share any pointer
@@ -2193,18 +2081,6 @@ static bool BuildClonedChain(void* srcGSR, uint32_t customEventId,
     out->origEventId = origEventId;
     out->newEventId = customEventId;
     return true;
-}
-
-// helper: SEH-safe pointer dump (can't __try inside InjectCustomTracks - uses std::vector)
-static void SafeDumpQwords(void* p, char* outBuf, size_t outSz, int n = 8) {
-    outBuf[0] = 0;
-    if (!p) return;
-    for (int q = 0; q < n; q++) {
-        uint64_t v = 0;
-        __try { v = *((uint64_t*)p + q); } __except(1) { return; }
-        char tmp[32]; snprintf(tmp, sizeof(tmp), "%016llX ", (unsigned long long)v);
-        strncat_s(outBuf, outSz, tmp, _TRUNCATE);
-    }
 }
 
 static void InjectCustomTracks(void* sysRes) {
@@ -2957,7 +2833,6 @@ public:
 
             if (strcmp(name, "DSMusicPlayerSystemResource") == 0) {
                 Log("[MUSICMOD] OnFinishLoadGroup: found DSMusicPlayerSystemResource @ %p\n", obj);
-                g_pSysResource = obj;
                 InjectCustomTracks(obj);
             }
         }
@@ -3022,24 +2897,11 @@ static void RegisterListener(void* streamingManager) {
 //   33 ED             xor ebp, ebp
 // (next instr is lea rax,[rip+X] which is RIP-relative, don't touch)
 
-static const char* SIG_STREAMING_CTOR =
-    "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 "
-    "48 89 7C 24 20 41 56 48 83 EC 20 33 ED 48 8D 05";
-static const int CTOR_STOLEN_BYTES = 28;
 
 static const char* SIG_STREAMING_INSTANCE =
     "48 89 05 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 D2 "
     "41 B8 F8 0A 00 00 48 8B C8 48 8B D8 E8";
 
-typedef void* (__fastcall* StreamingCtorFn)(void* thisPtr);
-static StreamingCtorFn g_origStreamingCtor = nullptr;
-
-static void* __fastcall Hook_StreamingCtor(void* manager) {
-    Log("[MUSICMOD] StreamingManager::ctor this=%p\n", manager);
-    void* result = g_origStreamingCtor(manager);
-    RegisterListener(manager);
-    return result;
-}
 
 // ============================================================
 // Wwise exports
@@ -3067,8 +2929,6 @@ static const char* WWISE_SEEKONEVENT_MANGLED =
 
 // AK::SoundEngine::ExecuteActionOnEvent (ID variant) - likely how music player
 // triggers sample play/stop (Y press uses this, not PostEvent)
-static const char* WWISE_EXECUTEACTIONONEVENT_ID_MANGLED =
-    "?ExecuteActionOnEvent@SoundEngine@AK@@YA?AW4AKRESULT@@IW4AkActionOnEventType@12@_KHW4AkCurveInterpolation@@I@Z";
 
 // Extra APIs that the music player may actually use for track playback.
 // Sound_Of_Nature mod hooks these - theory: PostTrigger drives Music Switch Containers
@@ -3081,16 +2941,10 @@ static const char* WWISE_POSTTRIGGER_W_MANGLED =
     "?PostTrigger@SoundEngine@AK@@YA?AW4AKRESULT@@PEB_W_K@Z";
 static const char* WWISE_SETSWITCH_ID_MANGLED =
     "?SetSwitch@SoundEngine@AK@@YA?AW4AKRESULT@@II_K@Z";
-static const char* WWISE_SETSTATE_ID_MANGLED =
-    "?SetState@SoundEngine@AK@@YA?AW4AKRESULT@@II@Z";
 // app focus pathway (DS2's state manager sub_1406784f0 fires these when
 // the game window gains/loses focus). Alt-tab triggers Suspend, return to
 // game triggers WakeupFromSuspend. Hooking both to diagnose custom track
 // voice death on tab-back.
-static const char* WWISE_SUSPEND_MANGLED =
-    "?Suspend@SoundEngine@AK@@YA?AW4AKRESULT@@_N0@Z";
-static const char* WWISE_WAKEUP_MANGLED =
-    "?WakeupFromSuspend@SoundEngine@AK@@YA?AW4AKRESULT@@I@Z";
 
 // PostEventByIdFn declared earlier (forward decl)
 // GetIDFromString declared earlier
@@ -3106,13 +2960,11 @@ static StopPlayingIDFn g_stopPlayingID = nullptr;
 static void* g_postEventAddr = nullptr;
 static void* g_postEventNameAddr = nullptr;
 
-static volatile int g_pendingCustomTrack = -1; // set when HW breakpoint detects custom track access
 
 // ============================================================
 // Hardware breakpoint - detect when music player accesses custom tracks
 // ============================================================
 
-// (g_watchAddrs and g_watchCount declared earlier as forward decl)
 
 // Dump registers + shallow stack trace on any unhandled crash we can catch
 // first-chance. Registered as the FIRST vectored handler so we get called
@@ -3196,82 +3048,6 @@ static LONG CALLBACK CrashDumpVEH(PEXCEPTION_POINTERS ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static LONG CALLBACK MusicVEH(PEXCEPTION_POINTERS ep) {
-    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-
-    // check DR6 to see which breakpoint fired
-    uintptr_t dr6 = ep->ContextRecord->Dr6;
-    int hitBp = -1;
-    if (dr6 & 1) hitBp = 0;
-    else if (dr6 & 2) hitBp = 1;
-    else if (dr6 & 4) hitBp = 2;
-    else if (dr6 & 8) hitBp = 3;
-
-    if (hitBp >= 0 && hitBp < g_watchCount) {
-        // hit our breakpoint! Track index = hitBp
-        g_pendingCustomTrack = hitBp;
-        Log("[MUSICMOD] HW BP hit: custom track %d accessed (RIP=%p)\n",
-            hitBp, (void*)ep->ContextRecord->Rip);
-    }
-
-    // clear DR6 and set RF flag to skip the instruction restart issue
-    ep->ContextRecord->Dr6 = 0;
-    ep->ContextRecord->EFlags |= 0x10000; // RF flag
-
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-
-static void InstallHwBreakpoints() {
-    // set DR0-DR3 on all game threads to watch our custom tracks' TrackId fields
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-
-    THREADENTRY32 te;
-    te.dwSize = sizeof(te);
-    DWORD pid = GetCurrentProcessId();
-    DWORD myTid = GetCurrentThreadId();
-    int threadsSet = 0;
-
-    if (Thread32First(snap, &te)) {
-        do {
-            if (te.th32OwnerProcessID != pid) continue;
-            if (te.th32ThreadID == myTid) continue;
-
-            HANDLE hThread = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
-                                        FALSE, te.th32ThreadID);
-            if (!hThread) continue;
-
-            SuspendThread(hThread);
-            CONTEXT ctx = {};
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            if (GetThreadContext(hThread, &ctx)) {
-                // set up to 4 hardware breakpoints on TrackId fields (offset +0x20)
-                if (g_watchCount > 0) ctx.Dr0 = g_watchAddrs[0];
-                if (g_watchCount > 1) ctx.Dr1 = g_watchAddrs[1];
-                if (g_watchCount > 2) ctx.Dr2 = g_watchAddrs[2];
-                if (g_watchCount > 3) ctx.Dr3 = g_watchAddrs[3];
-
-                // DR7: enable each BP, condition=read/write (11), length=4 bytes (11)
-                uint64_t dr7 = 0;
-                for (int i = 0; i < g_watchCount && i < 4; i++) {
-                    dr7 |= (uint64_t)1 << (i * 2); // local enable
-                    dr7 |= (uint64_t)0x3 << (16 + i * 4); // RW = read/write
-                    dr7 |= (uint64_t)0x3 << (18 + i * 4); // LEN = 4 bytes
-                }
-                ctx.Dr7 = dr7;
-                SetThreadContext(hThread, &ctx);
-                threadsSet++;
-            }
-            ResumeThread(hThread);
-            CloseHandle(hThread);
-        } while (Thread32Next(snap, &te));
-    }
-    CloseHandle(snap);
-    Log("[MUSICMOD] HW breakpoints set on %d threads (%d watch addrs)\n", threadsSet, g_watchCount);
-}
-
 // ============================================================
 // Wwise native audio - bank building + loading
 // ============================================================
@@ -3298,7 +3074,6 @@ static LoadBankMemoryFn g_loadBankMemoryView = nullptr;
 static LoadBankMemoryFn g_origLoadBankMemoryView = nullptr;
 static LoadBankByIdFn g_loadBankById = nullptr;
 static LoadBankByIdFn g_origLoadBankById = nullptr;
-static PostEventByIdFn g_postEventDirect = nullptr;
 
 // captured template bank globals declared earlier (forward decl)
 
@@ -3365,7 +3140,6 @@ static void CaptureBank(const void* bankData, uint32_t bankSize, const char* sou
                         // empty stub, larger = multi-source complex track.
                         memcpy(g_realMusicTrackBody, bp + ip + 5, itemSize);
                         g_realMusicTrackSize = itemSize;
-                        g_realMusicTrackSourceBankId = g_capturedBankCount;
                         uint32_t itemId = *(uint32_t*)(bp + ip + 5);
                         Log("[MUSICMOD] captured CAkMusicTrack template (size=%u id=%u) from bank #%u\n",
                             itemSize, itemId, g_capturedBankCount);
@@ -3382,7 +3156,6 @@ static void CaptureBank(const void* bankData, uint32_t bankSize, const char* sou
                                itemSize <= sizeof(g_realMusicSegmentBody)) {
                         memcpy(g_realMusicSegmentBody, bp + ip + 5, itemSize);
                         g_realMusicSegmentSize = itemSize;
-                        g_realMusicSegmentSourceBankId = g_capturedBankCount;
                         uint32_t itemId = *(uint32_t*)(bp + ip + 5);
                         Log("[MUSICMOD] captured CAkMusicSegment template (size=%u id=%u) from bank #%u\n",
                             itemSize, itemId, g_capturedBankCount);
@@ -3399,7 +3172,6 @@ static void CaptureBank(const void* bankData, uint32_t bankSize, const char* sou
                                itemSize <= sizeof(g_realMusicRanSeqBody)) {
                         memcpy(g_realMusicRanSeqBody, bp + ip + 5, itemSize);
                         g_realMusicRanSeqSize = itemSize;
-                        g_realMusicRanSeqSourceBankId = g_capturedBankCount;
                         uint32_t itemId = *(uint32_t*)(bp + ip + 5);
                         Log("[MUSICMOD] captured CAkMusicRanSeqCntr template (size=%u id=%u) from bank #%u\n",
                             itemSize, itemId, g_capturedBankCount);
@@ -3479,8 +3251,6 @@ static void CaptureBank(const void* bankData, uint32_t bankSize, const char* sou
                     g_realWem = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, firstWemSize);
                     if (g_realWem) {
                         memcpy(g_realWem, dp + dataOffset + firstWemOffset, firstWemSize);
-                        g_realWemSize = firstWemSize;
-                        g_realWemSourceId = firstSourceID;
                         Log("[MUSICMOD]   extracted WEM: %u bytes for sourceID %u\n",
                             firstWemSize, firstSourceID);
                     }
@@ -3745,187 +3515,6 @@ static uint32_t ReplaceU32(uint8_t* buf, uint32_t size, uint32_t oldId, uint32_t
         }
     }
     return hits;
-}
-
-static uint8_t* BuildExtendedBank(int numTracks, uint32_t* outSize, uint32_t newBankId) {
-    if (!g_audioBank || g_audioBankSize == 0) return nullptr;
-
-    // Prefer the music-engine chain from M61 if we can find it in g_audioBank.
-    // Falls back to the old plain Sound/Action/Event append if any item is
-    // missing (we'd lose audio but at least wouldn't crash the bank).
-    uint32_t m61EventSz=0, m61ActSz=0, m61MRSCSz=0, m61MSegSz=0, m61MTrkSz=0;
-    auto m61Event = FindHircItemById(g_audioBank, g_audioBankSize, 4,    M61_EVENT_ID,       &m61EventSz);
-    auto m61Act   = FindHircItemById(g_audioBank, g_audioBankSize, 3,    M61_ACTION_ID,      &m61ActSz);
-    auto m61MRSC  = FindHircItemById(g_audioBank, g_audioBankSize, 0x0D, M61_MUSICRSC_ID,    &m61MRSCSz);
-    auto m61MSeg  = FindHircItemById(g_audioBank, g_audioBankSize, 0x0A, M61_MUSICSEG_ID,    &m61MSegSz);
-    auto m61MTrk  = FindHircItemById(g_audioBank, g_audioBankSize, 0x0B, M61_MUSICTRACK_ID,  &m61MTrkSz);
-    bool useMusicChain = (m61Event && m61Act && m61MRSC && m61MSeg && m61MTrk);
-    Log("[MUSICMOD] BuildExtendedBank: useMusicChain=%d (E=%u A=%u MR=%u MS=%u MT=%u)\n",
-        useMusicChain?1:0, m61EventSz, m61ActSz, m61MRSCSz, m61MSegSz, m61MTrkSz);
-
-    // find HIRC chunk in original bank
-    auto src = g_audioBank;
-    size_t pos = 0;
-    size_t hircChunkOffset = 0;
-    uint32_t hircChunkSize = 0;
-    while (pos + 8 <= g_audioBankSize) {
-        if (memcmp(src + pos, "HIRC", 4) == 0) {
-            hircChunkOffset = pos;
-            hircChunkSize = *(uint32_t*)(src + pos + 4);
-            break;
-        }
-        uint32_t cs = *(uint32_t*)(src + pos + 4);
-        pos += 8 + cs;
-    }
-    if (!hircChunkOffset) return nullptr;
-
-    // calculate space for new items
-    uint32_t newItemsSize = 0;
-    uint32_t newItemsPerTrack = 0;
-    if (useMusicChain) {
-        // 5 items per track: MusicTrack + MusicSegment + MusicRanSeqCntr + Action + Event
-        newItemsSize = numTracks * (5*5 + m61MTrkSz + m61MSegSz + m61MRSCSz + m61ActSz + m61EventSz);
-        newItemsPerTrack = 5;
-    } else {
-        if (g_realSoundSize > 0) newItemsSize += numTracks * (5 + g_realSoundSize);
-        if (g_realActionSize > 0) newItemsSize += numTracks * (5 + g_realActionSize);
-        newItemsSize += numTracks * (5 + 9);
-        newItemsPerTrack = 3;
-    }
-
-    uint32_t newBankSize = (uint32_t)g_audioBankSize + newItemsSize;
-    auto bank = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, newBankSize);
-    if (!bank) return nullptr;
-
-    size_t hircNumItemsOffset = hircChunkOffset + 8;
-    size_t hircItemsEnd = hircChunkOffset + 8 + hircChunkSize;
-
-    memcpy(bank, src, hircItemsEnd);
-    if (hircItemsEnd < g_audioBankSize) {
-        memcpy(bank + hircItemsEnd + newItemsSize, src + hircItemsEnd, g_audioBankSize - hircItemsEnd);
-    }
-
-    uint32_t origNumItems = *(uint32_t*)(bank + hircNumItemsOffset);
-    *(uint32_t*)(bank + hircNumItemsOffset) = origNumItems + (uint32_t)numTracks * newItemsPerTrack;
-    *(uint32_t*)(bank + hircChunkOffset + 4) = hircChunkSize + newItemsSize;
-    *(uint32_t*)(bank + 8 + 4) = newBankId;
-
-    uint8_t* p = bank + hircItemsEnd;
-    auto w8  = [&](uint8_t v) { *p++ = v; };
-    auto w32 = [&](uint32_t v){ *(uint32_t*)p = v; p += 4; };
-
-    // Helper: append a single HIRC item by copying `bodySize` bytes from
-    // `bodyTemplate`, writing the type+size header first.
-    auto appendItem = [&](uint8_t type, const uint8_t* bodyTemplate, uint32_t bodySize,
-                          uint8_t** outBodyStart) {
-        w8(type);
-        w32(bodySize);
-        uint8_t* bodyStart = p;
-        memcpy(bodyStart, bodyTemplate, bodySize);
-        p += bodySize;
-        if (outBodyStart) *outBodyStart = bodyStart;
-    };
-
-    for (int i = 0; i < numTracks; i++) {
-        uint32_t newEventId     = CUSTOM_EVENT_BASE      + i;
-        uint32_t newActionId    = CUSTOM_ACTION_BASE     + i;
-        uint32_t newMRSCId      = CUSTOM_MUSICRSC_BASE   + i;
-        uint32_t newMSegId      = CUSTOM_MUSICSEG_BASE   + i;
-        uint32_t newMTrackId    = CUSTOM_MUSICTRACK_BASE + i;
-
-        if (useMusicChain) {
-            // 1. CAkMusicTrack (type 0x0B)
-            uint8_t* mtBody = nullptr;
-            appendItem(0x0B, m61MTrk, m61MTrkSz, &mtBody);
-            ReplaceU32(mtBody, m61MTrkSz, M61_MUSICTRACK_ID, newMTrackId);
-            // DirectParentID = parent MusicSegment
-            ReplaceU32(mtBody, m61MTrkSz, M61_MUSICSEG_ID,   newMSegId);
-            // Iteration 1: KEEP sourceID 676622012 so audio plays M61 through our own chain
-
-            // 2. CAkMusicSegment (type 0x0A)
-            uint8_t* msBody = nullptr;
-            appendItem(0x0A, m61MSeg, m61MSegSz, &msBody);
-            ReplaceU32(msBody, m61MSegSz, M61_MUSICSEG_ID,   newMSegId);
-            ReplaceU32(msBody, m61MSegSz, M61_MUSICRSC_ID,   newMRSCId);
-            ReplaceU32(msBody, m61MSegSz, M61_MUSICTRACK_ID, newMTrackId);
-
-            // 3. CAkMusicRanSeqCntr (type 0x0D)
-            uint8_t* mrBody = nullptr;
-            appendItem(0x0D, m61MRSC, m61MRSCSz, &mrBody);
-            ReplaceU32(mrBody, m61MRSCSz, M61_MUSICRSC_ID,   newMRSCId);
-            ReplaceU32(mrBody, m61MRSCSz, M61_MUSICSEG_ID,   newMSegId);
-            // OG MRSC's DirectParentID = 629350378 (0x25831FEA) lives in a bank
-            // we don't control. The music engine may reject our MRSC if it can't
-            // resolve the parent. Null it out so our MRSC stands as a root music
-            // node. DirectParentID sits at body +0x0D in NodeBaseParams layout.
-            ReplaceU32(mrBody, m61MRSCSz, 629350378u, 0u);
-
-            // 4. CAkActionPlay (type 3)
-            uint8_t* aBody = nullptr;
-            appendItem(3, m61Act, m61ActSz, &aBody);
-            ReplaceU32(aBody, m61ActSz, M61_ACTION_ID,     newActionId);
-            ReplaceU32(aBody, m61ActSz, M61_MUSICRSC_ID,   newMRSCId);
-            // ActionPlay has ulFileID = bankID-of-target (727071332 = bank #15)
-            // at +0x0E. Set to 0 so Wwise resolves target from ANY loaded bank,
-            // which will find our newMRSCId in OUR extended bank.
-            ReplaceU32(aBody, m61ActSz, 727071332u,        0u);
-
-            // 5. CAkEvent (type 4)
-            uint8_t* eBody = nullptr;
-            appendItem(4, m61Event, m61EventSz, &eBody);
-            ReplaceU32(eBody, m61EventSz, M61_EVENT_ID,   newEventId);
-            ReplaceU32(eBody, m61EventSz, M61_ACTION_ID,  newActionId);
-        } else {
-            // fallback: plain Sound/Action/Event (won't produce music-engine audio
-            // but keeps the bank valid)
-            uint32_t soundId  = CUSTOM_SOUND_BASE + i;
-            uint32_t mediaId  = CUSTOM_MEDIA_BASE + i;
-            if (g_realSoundSize > 0) {
-                w8(2);
-                w32(g_realSoundSize);
-                memcpy(p, g_realSoundBody, g_realSoundSize);
-                *(uint32_t*)(p + 0) = soundId;
-                *(uint32_t*)(p + 0x04) = 0x00010001u;
-                *(uint32_t*)(p + 0x09) = mediaId;
-                p[0x0D] = 0;
-                p += g_realSoundSize;
-            }
-            if (g_realActionSize > 0) {
-                w8(3);
-                w32(g_realActionSize);
-                memcpy(p, g_realActionBody, g_realActionSize);
-                *(uint32_t*)(p + 0) = newActionId;
-                *(uint32_t*)(p + 0x06) = soundId;
-                p += g_realActionSize;
-            }
-            w8(4);
-            w32(9);
-            w32(newEventId);
-            w8(1);
-            w32(newActionId);
-        }
-    }
-
-    *outSize = newBankSize;
-    Log("[MUSICMOD] BuildExtendedBank: orig=%u new=%u items_added=%u (chain=%s)\n",
-        (uint32_t)g_audioBankSize, newBankSize,
-        (uint32_t)numTracks * newItemsPerTrack, useMusicChain ? "music" : "sound");
-
-    // dump the extended bank to disk for offline wwiser analysis when we have
-    // the music chain; only dump once to avoid filling disk
-    static bool s_bankDumped = false;
-    if (useMusicChain && !s_bankDumped) {
-        char path[MAX_PATH];
-        snprintf(path, MAX_PATH, "%s\\sd_music\\.cache\\extended_music.bnk", g_gameDir);
-        FILE* f = fopen(path, "wb");
-        if (f) {
-            fwrite(bank, 1, newBankSize, f);
-            fclose(f);
-            Log("[MUSICMOD] dumped extended bank to %s (%u bytes)\n", path, newBankSize);
-            s_bankDumped = true;
-        }
-    }
-    return bank;
 }
 
 // Build a STANDALONE bank with only our 6 new HIRC items per track. No copy
@@ -4349,43 +3938,9 @@ struct WavPcmData {
     uint16_t bitsPerSample;
 };
 
-static WavPcmData LoadWavPcm(const char* path) {
-    WavPcmData result = {};
-    FILE* f = fopen(path, "rb");
-    if (!f) return result;
-
-    uint8_t hdr[44];
-    if (fread(hdr, 1, 44, f) < 44 || memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) {
-        fclose(f); return result;
-    }
-
-    result.channels = *(uint16_t*)(hdr + 22);
-    result.sampleRate = *(uint32_t*)(hdr + 24);
-    result.bitsPerSample = *(uint16_t*)(hdr + 34);
-
-    fseek(f, 0, SEEK_END);
-    long fileSize = ftell(f);
-    result.size = (uint32_t)(fileSize - 44);
-    fseek(f, 44, SEEK_SET);
-
-    result.data = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, result.size);
-    if (result.data) fread(result.data, 1, result.size, f);
-    fclose(f);
-    return result;
-}
-
 // ============================================================
 // PostEvent hook - enhanced logging for Wwise debugging
 // ============================================================
-
-// SUBSTITUTION TEST: when the music player calls its sample-play event (2147876058),
-// swap it out for our custom event ID 0xAD100000 so we can verify whether our
-// custom bank's Sound -> WEM data actually produces audio at the speakers.
-// If we hear SOMETHING (even garbage / silence), the bank chain works.
-// If we hear NOTHING, the bank/SetMedia routing is broken.
-static volatile bool g_substEnabled = false;
-static volatile int  g_substCount = 0;
-static uintptr_t     g_musicCallbackAddr = 0; // = g_gameBase + 0x26B5080 once known
 
 static uint32_t __cdecl Hook_PostEvent(
     uint32_t eventId, uint64_t gameObjId, uint32_t flags,
@@ -4393,8 +3948,6 @@ static uint32_t __cdecl Hook_PostEvent(
     uint32_t numExtSrc, void* extSrc, uint32_t playingId) {
 
     bool isMusic = (flags & 0x2000) != 0;
-
-    uint32_t origEvent = eventId;
 
     // tag our custom events with the track name so the log is grep-friendly
     // for the "which samples work" question.
@@ -4409,30 +3962,15 @@ static uint32_t __cdecl Hook_PostEvent(
                      piggy ? "piggy " : "",
                      slot, g_tracks[slot].title.c_str());
             customLabel = labelBuf;
-            // stash this event so we can replay it after a Wwise Suspend/Wake
-            // cycle (alt-tab). Wwise's music engine doesn't restore our custom
-            // voices on wake; re-posting the event in Hook_Wakeup does.
-            g_lastCustomEventId  = eventId;
-            g_lastCustomGameObj  = gameObjId;
-            g_lastCustomFlags    = flags;
-            g_lastCustomCallback = callback;
             if (g_tracks[slot].scIndex >= 0) ScPlayTrack(g_tracks[slot].scPlaylist, g_tracks[slot].scIndex);
+            else ScStop();
         }
     }
 
-    // SUBST disabled - we now patch the TrackResource chain directly at inject time
-    // instead of intercepting PostEvent calls. Leaving the infra here in case we need
-    // it for a narrow targeted hijack later.
     // an OG music event replaces our track: stop SoundCloud now instead of waiting for the monitor
     if (isMusic && !customLabel) ScPause();
 
-    bool isMusicPlay = false;
-    if (isMusicPlay) {
-        uint32_t idx = (uint32_t)(g_substCount++ % g_tracks.size());
-        eventId = CUSTOM_EVENT_BASE + idx;
-        Log("[MUSICMOD] *** SUBST: event %u -> %u (custom track %u, gameObj=%llu)\n",
-            origEvent, eventId, idx, (unsigned long long)gameObjId);
-    } else if (isMusic || customLabel) {
+    if (isMusic || customLabel) {
         // Music events and our custom events: always log (low frequency,
         // diagnostic signal we always want to see).
         Log("[MUSICMOD] PE id=%u (0x%08X)%s%s obj=%llu fl=0x%X cb=%p pid=%u\n",
@@ -4485,13 +4023,9 @@ static uint32_t __cdecl Hook_PostEvent(
     uint32_t result = g_origPostEvent(eventId, gameObjId, flags,
         callback, cookie, numExtSrc, extSrc, playingId);
 
-    // stash the playingId for custom events so the focus watcher can stop
-    // the previous voice before re-posting on alt-tab return.
-    // also start a wallclock so we can SeekOnEvent back to position on resume.
+    // the SoundCloud monitor follows this voice's position
     if (customLabel && result != 0) {
         g_lastCustomPlayingId = result;
-        QueryPerformanceCounter(&g_lastCustomPostTick);
-        g_lastCustomPositionMs = 0;
     }
 
     if (isMusic || customLabel) {
@@ -4522,58 +4056,22 @@ static uint32_t __cdecl Hook_PostEventName(
 // PostTrigger / SetSwitch / SetState hooks - Sound_Of_Nature theory:
 // music player drives samples via PostTrigger, not PostEvent
 // ============================================================
-// AK::SoundEngine::ExecuteActionOnEvent(eventId, actionType, gameObj, transTimeMs, fadeCurve, playingId)
-// actionType: 1=Stop, 2=Pause, 3=Resume, 4=Break, 5=ReleaseEnvelope, 6=Play
-typedef int32_t (__cdecl* ExecuteActionOnEventFn)(
-    uint32_t eventId, int32_t actionType, uint64_t gameObjId,
-    int32_t transTimeMs, int32_t fadeCurve, uint32_t playingId);
 typedef int32_t (__cdecl* PostTriggerIdFn)(uint32_t triggerId, uint64_t gameObjId);
 typedef int32_t (__cdecl* PostTriggerNameAFn)(const char* triggerName, uint64_t gameObjId);
 typedef int32_t (__cdecl* PostTriggerNameWFn)(const wchar_t* triggerName, uint64_t gameObjId);
 typedef int32_t (__cdecl* SetSwitchIdFn)(uint32_t groupId, uint32_t switchId, uint64_t gameObjId);
-typedef int32_t (__cdecl* SetStateIdFn)(uint32_t groupId, uint32_t stateId);
 
-static ExecuteActionOnEventFn g_origExecActionOnEvent = nullptr;
 static PostTriggerIdFn    g_origPostTriggerId    = nullptr;
 static PostTriggerNameAFn g_origPostTriggerNameA = nullptr;
 static PostTriggerNameWFn g_origPostTriggerNameW = nullptr;
 static SetSwitchIdFn      g_origSetSwitchId      = nullptr;
-static SetStateIdFn       g_origSetStateId       = nullptr;
 
 // unique (trig, gameObj) logging so we don't spam
-static uint32_t g_seenTrigs[256] = {};
-static uint64_t g_seenTrigObjs[256] = {};
-static int g_seenTrigCount = 0;
 
 static int32_t __cdecl Hook_PostTriggerId(uint32_t triggerId, uint64_t gameObjId) {
     Log("[MUSICMOD] PostTriggerId: trig=%u (0x%08X) gameObj=%llu\n",
         triggerId, triggerId, (unsigned long long)gameObjId);
     return g_origPostTriggerId(triggerId, gameObjId);
-}
-
-static int32_t __cdecl Hook_ExecActionOnEvent(
-    uint32_t eventId, int32_t actionType, uint64_t gameObjId,
-    int32_t transTimeMs, int32_t fadeCurve, uint32_t playingId) {
-
-    const char* actName = "?";
-    switch (actionType) {
-        case 1: actName = "STOP";    break;
-        case 2: actName = "PAUSE";   break;
-        case 3: actName = "RESUME";  break;
-        case 4: actName = "BREAK";   break;
-        case 5: actName = "RELEASE"; break;
-        case 6: actName = "PLAY";    break;
-    }
-
-    Log("[MUSICMOD] ExecActionOnEvent: ev=%u (0x%08X) action=%s(%d) gameObj=%llu trans=%dms playId=%u\n",
-        eventId, eventId, actName, actionType,
-        (unsigned long long)gameObjId, transTimeMs, playingId);
-
-    return g_origExecActionOnEvent(eventId, actionType, gameObjId, transTimeMs, fadeCurve, playingId);
-}
-
-static int32_t __cdecl Hook_SetStateId(uint32_t groupId, uint32_t stateId) {
-    return g_origSetStateId(groupId, stateId);
 }
 
 // Track when StopPlayingID kills a custom playingId. Helps diagnose the
@@ -4593,33 +4091,10 @@ static void __cdecl Hook_StopPlayingID(uint32_t playingId, int32_t transMs, int3
 // For OG music this fades + resumes transparently. For our cloned chain it
 // seemingly kills the voice. These hooks tell us exactly when the suspend
 // fires so we can correlate with track death.
-typedef int32_t (__cdecl* SuspendFn)(bool bRenderAnyway, bool bFadeOut);
-typedef int32_t (__cdecl* WakeupFromSuspendFn)(uint32_t delayMs);
-static SuspendFn           g_origSuspend = nullptr;
-static WakeupFromSuspendFn g_origWakeup  = nullptr;
-static int32_t __cdecl Hook_Suspend(bool bRenderAnyway, bool bFadeOut) {
-    Log("[MUSICMOD] *** AK::SoundEngine::Suspend(renderAnyway=%d, fadeOut=%d) lastCustom=0x%08X\n",
-        (int)bRenderAnyway, (int)bFadeOut, g_lastCustomEventId);
-    g_engineSuspended = true;
-    int32_t r = g_origSuspend(bRenderAnyway, bFadeOut);
-    Log("[MUSICMOD] *** Suspend returned %d\n", r);
-    return r;
-}
 // Track the last-fired custom event so we can re-post it on Wakeup. Wwise's
 // music engine doesn't auto-resume our custom events after alt-tab (unlike
 // OG music which registers a music state machine), so we manually re-trigger
 // playback once the engine wakes up. (globals are forward-declared at top.)
-
-static int32_t __cdecl Hook_Wakeup(uint32_t delayMs) {
-    Log("[MUSICMOD] *** AK::SoundEngine::WakeupFromSuspend(delay=%u)\n", delayMs);
-    int32_t r = g_origWakeup(delayMs);
-    Log("[MUSICMOD] *** Wakeup returned %d\n", r);
-    g_engineSuspended = false;
-
-    // resume stashed custom event (unused while Suspend/Wakeup hooks are
-    // disabled - retained for when we figure out a crash-free hook path)
-    return r;
-}
 
 static int32_t __cdecl Hook_PostTriggerNameA(const char* trig, uint64_t gameObjId) {
     Log("[MUSICMOD] PostTriggerA: \"%s\" gameObj=%llu\n",
@@ -4670,13 +4145,11 @@ static const uintptr_t WSSI_PLAY_OFFSET       = 0x269B3D0; // vtable[0x108] Play
 static const uintptr_t WSSI_GETPOS_OFFSET     = 0x269B960; // vtable[0xB0] GetPositionSeconds
 static const uintptr_t WSSI_VTABLE_OFFSET     = 0x3440FA0; // class vtable
 static const uintptr_t MUSIC_SYSTEM_PTR_OFFSET= 0x62591F8; // data_1462591f8 (singleton ptr)
-static const uintptr_t ACTION_GATE_OFFSET     = 0x28F12A0; // sub_1428f12a0 (returns byte[arg1+0xc4])
 // data_146259218 = audio resource manager singleton (live build). vtable[0x20]
 // is the resolver: takes a SoundResource and writes an AudioNodeHolder
 // out-param. Used by both WSSI factories. Note the binja .bndb is from an
 // older build that placed this 72 bytes higher (0x6259260); we resolve the
 // real address dynamically by reading factory B's `mov rcx, [rip+disp]`.
-static const uintptr_t AUDIO_RESMGR_PTR_OFFSET = 0x6259218;
 
 // Runtime-resolved addresses (filled by ResolveGameAddresses)
 static uintptr_t g_wssiFactoryA = 0;
@@ -5036,49 +4509,6 @@ static void ResolveGameAddresses() {
         kSlotTableNewOff);
 }
 
-// Polled by hot-path hooks to dump the singleton the first time it's
-// non-null. After first dump, only dumps once per 5 seconds to keep the log
-// readable. Safe to call from any hook (no allocation, no locks).
-static void MaybeDumpSingleton(const char* tag) {
-    static void* s_lastSeen = nullptr;
-    static DWORD s_lastDumpTick = 0;
-    if (!g_musicEngineGlobal) return;
-    void* cur = nullptr;
-    __try { cur = *g_musicEngineGlobal; } __except(1) { return; }
-    if (!cur) return;
-    DWORD now = GetTickCount();
-    if (cur != s_lastSeen) {
-        char buf[80];
-        snprintf(buf, sizeof(buf), "first-seen via %s", tag);
-        DumpMusicEngineSingleton(buf);
-        s_lastSeen = cur;
-        s_lastDumpTick = now;
-    } else if (now - s_lastDumpTick > 5000) {
-        char buf[80];
-        snprintf(buf, sizeof(buf), "periodic via %s", tag);
-        DumpMusicEngineSingleton(buf);
-        s_lastDumpTick = now;
-    }
-}
-
-// Cap extension: small VirtualProtect-wrapped byte/u32 patcher.
-static bool PatchByte(void* addr, uint8_t newByte, const char* what) {
-    DWORD oldProt = 0;
-    if (!VirtualProtect(addr, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        Log("[MUSICMOD] [extend] VirtualProtect failed for %s @ %p: %lu\n",
-            what, addr, GetLastError());
-        return false;
-    }
-    uint8_t orig = *(uint8_t*)addr;
-    *(uint8_t*)addr = newByte;
-    DWORD tmp = 0;
-    VirtualProtect(addr, 1, oldProt, &tmp);
-    FlushInstructionCache(GetCurrentProcess(), addr, 1);
-    Log("[MUSICMOD] [extend] patched %s @ %p: 0x%02X -> 0x%02X\n",
-        what, addr, orig, newByte);
-    return true;
-}
-
 static bool PatchU32(void* addr, uint32_t newVal, const char* what) {
     DWORD oldProt = 0;
     if (!VirtualProtect(addr, 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
@@ -5094,27 +4524,6 @@ static bool PatchU32(void* addr, uint32_t newVal, const char* what) {
     Log("[MUSICMOD] [extend] patched %s @ %p: 0x%08X -> 0x%08X\n",
         what, addr, orig, newVal);
     return true;
-}
-
-// SEH wrapper around sub_140c10d90 (bucket fill). With LEA-relocation
-// patches active, the original function crashes deep in jemalloc free
-// path because of the implicit-pointer-arithmetic problem. SEH catches
-// the AV so the engine survives - we know it's running with partially-
-// initialized bucket state, but at least we get to see what happens
-// downstream instead of the process dying immediately.
-//
-// This is exploratory - intentionally not a real fix. The crash means
-// some bucket entries didn't get populated, so music routing for those
-// would be broken. Goal: see if the engine still runs at all and what
-// downstream behavior tells us.
-static void __cdecl Hook_BucketFill_SwallowCrash(void* singleton) {
-    if (!g_origBucketFill) return;
-    __try {
-        g_origBucketFill(singleton);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Log("[MUSICMOD] [extend] swallowed crash in sub_140c10d90 (bucket fill)\n");
-        Log("[MUSICMOD] [extend] engine state will be partially initialized\n");
-    }
 }
 
 // sub_1400ba3c0 - generic destructor router. Layout:
@@ -5580,59 +4989,6 @@ static void* __cdecl Hook_MusicCtor(void* origBuf) {
         ApplySlotTableRelocationPatches();
     }
     return ret;
-
-    // ===== unreachable scaffolding - kept for future iteration =====
-    int patches = 0;
-
-    // === sub_140c11d50 (refcount walk) ===
-    if (g_musicWalkAddr) {
-        // +0x1D: lea rdi, [rcx+0x1978]  (slot[0]+8 walked head)
-        //   bytes: 48 8D B9 78 19 00 00, disp32 at +0x20 -> 0x4008
-        if (PatchU32((void*)(g_musicWalkAddr + 0x20), SLOT_TABLE_NEW_OFFSET + 8,
-                     "walk: head LEA disp")) patches++;
-        // +0x24: BE 64 00 00 00 (mov esi, 0x64), imm at +0x25 -> 0xC8
-        if (PatchByte((void*)(g_musicWalkAddr + 0x25), EXTENDED_CAP_BYTE,
-                      "walk: loop count")) patches++;
-        // +0x6C: lea rax, [rbp+0x1970] (slot table base) - bytes: 48 8D 85 70 19 00 00
-        if (PatchU32((void*)(g_musicWalkAddr + 0x6F), SLOT_TABLE_NEW_OFFSET,
-                     "walk: base LEA disp")) patches++;
-        // +0x73: lea rdx, [rax+0x960] (end marker) - bytes: 48 8D 90 60 09 00 00
-        if (PatchU32((void*)(g_musicWalkAddr + 0x76), SLOT_TABLE_NEW_SIZE,
-                     "walk: end marker disp")) patches++;
-    }
-
-    // === sub_140c10d90 (bucket/slot fill) ===
-    if (g_musicBucketAddr) {
-        // Walk #1: add rax, 0x1970 + lea r8, [rax+0x960]
-        if (PatchU32((void*)(g_musicBucketAddr + 0xE2), SLOT_TABLE_NEW_OFFSET,
-                     "bucket: walk1 add disp")) patches++;
-        if (PatchU32((void*)(g_musicBucketAddr + 0xE9), SLOT_TABLE_NEW_SIZE,
-                     "bucket: walk1 end disp")) patches++;
-        // Walk #2: lea rax, [r15+0x1970] + lea rcx, [rax+0x960]
-        if (PatchU32((void*)(g_musicBucketAddr + 0x328), SLOT_TABLE_NEW_OFFSET,
-                     "bucket: walk2 base disp")) patches++;
-        if (PatchU32((void*)(g_musicBucketAddr + 0x32F), SLOT_TABLE_NEW_SIZE,
-                     "bucket: walk2 end disp")) patches++;
-        // Walk #3: lea rax, [r15+0x1970] + lea rcx, [rax+0x960]
-        if (PatchU32((void*)(g_musicBucketAddr + 0x714), SLOT_TABLE_NEW_OFFSET,
-                     "bucket: walk3 base disp")) patches++;
-        if (PatchU32((void*)(g_musicBucketAddr + 0x71B), SLOT_TABLE_NEW_SIZE,
-                     "bucket: walk3 end disp")) patches++;
-
-        // The 24 cap immediates at +0xA59..+0xEBC are BUCKET-FILL bounds,
-        // not slot table. Bumping them caused the engine to write 200
-        // entries into 100-entry buckets, overflowing adjacent bucket
-        // memory and crashing in the free-list manipulator at
-        // sub_14284ede0. Leaving them at original 0x64.
-        //
-        // The slot table walks at lines 110B0+/114A0+ use end-pointer
-        // comparison, not counts - already covered by the LEA disp32
-        // patches above.
-    }
-
-    Log("[MUSICMOD] [extend] applied %d patches: slot table relocated to +0x%X, walks scan %d\n",
-        patches, SLOT_TABLE_NEW_OFFSET, EXTENDED_CAP_BYTE);
-    return ret;
 }
 
 // Diagnostic helper: dump key regions of the music engine singleton so we
@@ -5714,55 +5070,13 @@ static bool LooksLikeFunctionPrologue(void* p) {
 // pointer types for the hooks
 typedef void* (__cdecl* WSSIFactoryFn)(void* resource);
 typedef int64_t (__cdecl* WSSIPlayFn)(void* instance);
-typedef uint32_t (*ActionGateFn)(void* action);
-// Audio resource manager resolver. Signature inferred from factory disasm:
-//   call qword [rax+0x20]   with rcx=resMgr, rdx=outHolder, r8=resource, r9b=flags
-typedef void (__cdecl* ResolverFn)(void* resMgr, void* outHolder,
-                                   void* resource, uint8_t flags);
 typedef float (__cdecl* WSSIGetPosFn)(void* instance);
 
 static WSSIFactoryFn g_origWSSIFactory   = nullptr;
 static WSSIFactoryFn g_origWSSIFactoryB  = nullptr;
 static WSSIPlayFn    g_origWSSIPlay      = nullptr;
-static ActionGateFn  g_origActionGate    = nullptr;
-static ResolverFn    g_origResolver      = nullptr;
 static WSSIGetPosFn  g_origWSSIGetPos    = nullptr;
-static void*         g_resolverAddr      = nullptr;
 
-// Observation-only hook for sub_1428f12a0. Reads the original +0xC4 byte and
-// returns it unchanged so game audio behaviour is preserved. Logs only type
-// 0x403 (ActionPlay) calls — those are the ones that matter for our music
-// chain — and rate-limits per-action-pointer so we don't drown in spam.
-static uint32_t Hook_ActionGate(void* action) {
-    if (!action) return 0;
-
-    uint8_t actualByte = 0;
-    uint16_t actionType = 0;
-    __try {
-        actualByte = *(uint8_t*)((uint8_t*)action + 0xC4);
-        actionType = *(uint16_t*)((uint8_t*)action + 0x34);
-    } __except(1) { return 0; }
-
-    if (actionType == 0x0403) {
-        // log first 200 type-0x403 calls so we cover the selftest window
-        static volatile long s_play403Calls = 0;
-        long n = InterlockedIncrement(&s_play403Calls);
-        if (n <= 200) {
-            // try to read action ulID - common Wwise layout has it at +0x10
-            uint32_t actionUlId = 0;
-            __try { actionUlId = *(uint32_t*)((uint8_t*)action + 0x10); } __except(1) {}
-            // also try +0x18 (other Wwise layouts)
-            uint32_t altId = 0;
-            __try { altId = *(uint32_t*)((uint8_t*)action + 0x18); } __except(1) {}
-            bool isOurs = ((actionUlId & 0xFFFFFF00u) == 0xAD300000u) ||
-                          ((altId      & 0xFFFFFF00u) == 0xAD300000u);
-            Log("[GATE] play#%ld action=%p +0x10=0x%08X +0x18=0x%08X +0xC4=%u%s\n",
-                n, action, actionUlId, altId, actualByte,
-                isOurs ? " *** OURS ***" : "");
-        }
-    }
-    return actualByte;  // return ORIGINAL value, no override
-}
 // g_gameBase / g_wssiVtable / g_musicSystemPtr defined above (forward decls);
 // they default to 0/nullptr. Earlier declarations at top of file.
 
@@ -6001,222 +5315,13 @@ static float __cdecl Hook_WSSIGetPos(void* instance) {
     return (float)posMs * kMsToSec;
 }
 
-// helper used by the resolver hook to detect whether the input resource came
-// from one of our cloned tracks
-static int FindCustomTrackByClonedRes(void* res) {
-    if (!res) return -1;
-    for (size_t t = 0; t < g_tracks.size(); t++) {
-        if (!g_tracks[t].pTrackResource) continue;
-        void* gsr40 = nullptr; void* gsr48 = nullptr;
-        __try {
-            gsr40 = *(void**)((uint8_t*)g_tracks[t].pTrackResource + 0x40);
-            gsr48 = *(void**)((uint8_t*)g_tracks[t].pTrackResource + 0x48);
-        } __except(1) {}
-        if (res == gsr40 || res == gsr48 || res == g_tracks[t].pTrackResource) {
-            return (int)t;
-        }
-    }
-    return -1;
-}
-
 // captures the first successful OG audio_node bytes so we can use them as a
 // template for cloning a LocalizedSimpleSoundResource per custom track.
-static uint8_t  g_ogLssrTemplate[0x400] = {};
-static size_t   g_ogLssrTemplateSize = 0;
-static uint32_t g_ogLssrOrigEvent = 0;
-static void*    g_ogLssrSourceTrack = nullptr;
-static volatile bool g_ogLssrCaptured = false;
 
-// scan OG TrackResources (the ones already in DSMusicPlayerSystem.AllTracks
-// before our injection) and check if `res` matches any of their +0x40/+0x48.
-// Returns the OG track index, or -1.
-static int FindOGTrackByRes(void* res, void* sysRes) {
-    if (!res || !sysRes) return -1;
-    auto* trackArr = (RawArray*)((uint8_t*)sysRes + 0x30);
-    uint32_t total = trackArr->count;
-    // skip the tail entries that are our injected customs
-    uint32_t ogCount = (total > (uint32_t)g_tracks.size()) ?
-                      total - (uint32_t)g_tracks.size() : total;
-    for (uint32_t i = 0; i < ogCount; i++) {
-        void* tr = trackArr->entries[i];
-        if (!tr) continue;
-        void* p40 = nullptr; void* p48 = nullptr;
-        __try {
-            p40 = *(void**)((uint8_t*)tr + 0x40);
-            p48 = *(void**)((uint8_t*)tr + 0x48);
-        } __except(1) {}
-        if (res == p40 || res == p48 || res == tr) {
-            return (int)i;
-        }
-    }
-    return -1;
-}
-
-
-// Resource manager resolver hook. Game calls this to bind a SoundResource
-// (either GSR or LSSR) into an AudioNodeHolder slot inside the WSSI being
-// constructed. Logging-only first pass: we want to see whether the music
-// player ever invokes the resolver with one of our cloned GSR pointers, and
-// what the resulting audio_node looks like (event ID at +0xD8).
-static void __cdecl Hook_Resolver(void* resMgr, void* outHolder,
-                                  void* resource, uint8_t flags) {
-    g_origResolver(resMgr, outHolder, resource, flags);
-
-    int customIdx = FindCustomTrackByClonedRes(resource);
-
-    // capture an OG track's resolved audio_node bytes once - we use it as a
-    // template to clone an LSSR-style resource per custom track in a follow-up
-    // build. Limit to the first OG match so the log stays small.
-    if (customIdx < 0 && !g_ogLssrCaptured && g_pSysResource) {
-        int ogIdx = FindOGTrackByRes(resource, g_pSysResource);
-        if (ogIdx >= 0) {
-            void* holder0 = nullptr;
-            void* node = nullptr;
-            uint32_t evId = 0;
-            __try {
-                holder0 = *(void**)outHolder;
-                if (holder0) {
-                    node = *(void**)((uint8_t*)holder0 + 0x20);
-                    if (node) evId = *(uint32_t*)((uint8_t*)node + 0xD8);
-                }
-            } __except(1) {}
-            // skip sentinel event IDs (0xFFFFFFxx pattern) - those are
-            // probably special tracks (silent BGM, title music) without a
-            // real Wwise event - their LSSRs aren't a useful template
-            bool isSentinel = (evId == 0 || (evId >> 24) == 0xFF);
-            if (node && evId != 0 && !isSentinel) {
-                __try {
-                    memcpy(g_ogLssrTemplate, node, sizeof(g_ogLssrTemplate));
-                    g_ogLssrTemplateSize = sizeof(g_ogLssrTemplate);
-                    g_ogLssrOrigEvent = evId;
-                    g_ogLssrSourceTrack = (void*)(uintptr_t)ogIdx;
-                    g_ogLssrCaptured = true;
-                    Log("[MUSICMOD] [TEMPLATE] captured OG audio_node from track[%d] node=%p eventId=0x%08X (%u bytes)\n",
-                        ogIdx, node, evId, (uint32_t)sizeof(g_ogLssrTemplate));
-                    // dump first 0x80 bytes for inspection
-                    for (int line = 0; line < 0x80; line += 0x20) {
-                        char buf[256] = {};
-                        for (int q = 0; q < 4; q++) {
-                            char tmp[24]; snprintf(tmp, sizeof(tmp), "%016llX ",
-                                                  (unsigned long long)*((uint64_t*)((uint8_t*)node + line) + q));
-                            strncat_s(buf, tmp, _TRUNCATE);
-                        }
-                        Log("[MUSICMOD] [TEMPLATE]   +0x%03X: %s\n", line, buf);
-                    }
-                    // also dump bytes around +0xD8 (event id) so we can see context
-                    for (int line = 0xC0; line < 0x100; line += 0x20) {
-                        char buf[256] = {};
-                        for (int q = 0; q < 4; q++) {
-                            char tmp[24]; snprintf(tmp, sizeof(tmp), "%016llX ",
-                                                  (unsigned long long)*((uint64_t*)((uint8_t*)node + line) + q));
-                            strncat_s(buf, tmp, _TRUNCATE);
-                        }
-                        Log("[MUSICMOD] [TEMPLATE]   +0x%03X: %s\n", line, buf);
-                    }
-                } __except(1) {
-                    Log("[MUSICMOD] [TEMPLATE] capture failed (read fault)\n");
-                }
-            } else if (node && isSentinel) {
-                // log so we know we skipped this OG track for being sentinel
-                static int s_skipLog = 0;
-                if (s_skipLog++ < 3) {
-                    Log("[MUSICMOD] [TEMPLATE] skipped OG track[%d] - sentinel event 0x%08X\n",
-                        ogIdx, evId);
-                }
-            }
-        }
-        return;
-    }
-
-    if (customIdx < 0) {
-        // skip non-custom traffic (very high volume - sounds, ambient, etc.)
-        return;
-    }
-
-    // dump what original wrote into the holder
-    void* holder0 = nullptr;
-    void* audioNode = nullptr;
-    uint32_t evId = 0;
-    const char* nodeType = nullptr;
-    __try {
-        holder0 = *(void**)outHolder;
-        if (holder0) {
-            audioNode = *(void**)((uint8_t*)holder0 + 0x20);
-            if (audioNode) {
-                evId = *(uint32_t*)((uint8_t*)audioNode + 0xD8);
-                nodeType = ObjTypeName(audioNode);
-            }
-        }
-    } __except(1) {}
-
-    uint32_t expectedEv = CUSTOM_EVENT_BASE + (uint32_t)customIdx;
-    Log("[MUSICMOD] [RESOLVE] custom[%d] \"%s\" res=%p flags=%u "
-        "-> holder=%p node=%p type=%s event=0x%08X (expected 0x%08X) %s\n",
-        customIdx, g_tracks[customIdx].title.c_str(), resource, flags,
-        holder0, audioNode, nodeType ? nodeType : "?",
-        evId, expectedEv, (evId == expectedEv) ? "OK" : "MISMATCH");
-
-    // dump first 0x100 bytes of the audio_node so we can identify its type
-    // and find the right field to override
-    if (audioNode) {
-        for (int line = 0; line < 0x100; line += 0x20) {
-            char buf[256] = {};
-            __try {
-                for (int q = 0; q < 4; q++) {
-                    uint64_t v = *((uint64_t*)((uint8_t*)audioNode + line) + q);
-                    char tmp[24]; snprintf(tmp, sizeof(tmp), "%016llX ",
-                                          (unsigned long long)v);
-                    strncat_s(buf, tmp, _TRUNCATE);
-                }
-            } __except(1) { strncat_s(buf, "<read fault>", _TRUNCATE); }
-            Log("[MUSICMOD]   node+0x%03X: %s\n", line, buf);
-        }
-    }
-    // also dump first 0x40 bytes of the holder
-    if (holder0) {
-        for (int line = 0; line < 0x40; line += 0x20) {
-            char buf[256] = {};
-            __try {
-                for (int q = 0; q < 4; q++) {
-                    uint64_t v = *((uint64_t*)((uint8_t*)holder0 + line) + q);
-                    char tmp[24]; snprintf(tmp, sizeof(tmp), "%016llX ",
-                                          (unsigned long long)v);
-                    strncat_s(buf, tmp, _TRUNCATE);
-                }
-            } __except(1) { strncat_s(buf, "<read fault>", _TRUNCATE); }
-            Log("[MUSICMOD]   holder+0x%03X: %s\n", line, buf);
-        }
-    }
-}
 
 // ============================================================
 // Main initialization
 // ============================================================
-
-static bool TryScanModule(HMODULE hMod, const char* modName,
-                          uintptr_t* outCtorAddr, uintptr_t* outInstAddr) {
-    uintptr_t base = (uintptr_t)hMod;
-    uintptr_t textStart, textEnd;
-    if (!GetPESection(base, ".text", &textStart, &textEnd)) {
-        Log("[MUSICMOD] no .text section in %s\n", modName);
-        return false;
-    }
-    size_t textSize = textEnd - textStart;
-    Log("[MUSICMOD] %s .text: %p - %p (%zu bytes)\n",
-        modName, (void*)textStart, (void*)textEnd, textSize);
-
-    *outCtorAddr = ScanPattern(textStart, textSize, SIG_STREAMING_CTOR);
-    *outInstAddr = ScanPattern(textStart, textSize, SIG_STREAMING_INSTANCE);
-
-    if (*outCtorAddr)
-        Log("[MUSICMOD] StreamingManager::ctor found in %s @ %p (offset +0x%llX)\n",
-            modName, (void*)*outCtorAddr, *outCtorAddr - base);
-    if (*outInstAddr)
-        Log("[MUSICMOD] StreamingManager::Instance sig found in %s @ %p\n",
-            modName, (void*)*outInstAddr);
-
-    return (*outCtorAddr != 0) || (*outInstAddr != 0);
-}
 
 static volatile LONG g_initGuard = 0;
 
@@ -6508,58 +5613,6 @@ static DWORD WINAPI InitThread(LPVOID) {
     // double-install crash that happened when both the early path AND the
     // deferred path tried to hook the same functions.
     g_gameBase = 0;
-    HMODULE hGame = (HMODULE)g_gameBase;
-
-    // Legacy dead block left in place for easy revert if the deferred
-    // approach breaks. Guarded by `if (g_gameBase != 0)` which is always
-    // false here, so this never runs.
-    if (g_gameBase != 0) {
-        // Signature-scan for all function addresses + derive data symbols
-        // (vtable, singleton) from RIP-relative refs. Robust to game updates
-        // that shift absolute offsets but keep prologue bytes.
-        ResolveGameAddresses();
-        g_musicCallbackAddr = g_gameBase + 0x26B5080; // sub_1426B5080 music callback (TODO: sig this)
-
-        Log("[MUSICMOD] WSSI resolved: factoryA=%p factoryB=%p play=%p vtable=%p musicSysPtr=%p\n",
-            (void*)g_wssiFactoryA, (void*)g_wssiFactoryB, (void*)g_wssiPlayFn,
-            (void*)g_wssiVtable, (void*)g_musicSystemPtr);
-
-        // WSSI hooks via MinHook - safer than our 14-byte JMP trampoline because
-        // MinHook uses HDE disassembly to relocate relative branches in the prologue.
-        void* factoryA = (void*)g_wssiFactoryA;
-        void* factoryB = (void*)g_wssiFactoryB;
-        void* playFn   = (void*)g_wssiPlayFn;
-
-        if (LooksLikeFunctionPrologue(factoryA)) {
-            void* tr = InstallHookMH(factoryA, (void*)Hook_WSSIFactory, "WSSI factoryA");
-            if (tr) g_origWSSIFactory = (WSSIFactoryFn)tr;
-        } else {
-            Log("[MUSICMOD] WSSI factoryA prologue mismatch at %p - SKIPPED\n", factoryA);
-        }
-        if (LooksLikeFunctionPrologue(factoryB)) {
-            void* tr = InstallHookMH(factoryB, (void*)Hook_WSSIFactoryB, "WSSI factoryB");
-            if (tr) g_origWSSIFactoryB = (WSSIFactoryFn)tr;
-        } else {
-            Log("[MUSICMOD] WSSI factoryB prologue mismatch at %p - SKIPPED\n", factoryB);
-        }
-        if (LooksLikeFunctionPrologue(playFn)) {
-            void* tr = InstallHookMH(playFn, (void*)Hook_WSSIPlay, "WSSI Play");
-            if (tr) g_origWSSIPlay = (WSSIPlayFn)tr;
-        } else {
-            Log("[MUSICMOD] WSSI Play prologue mismatch at %p - SKIPPED\n", playFn);
-        }
-
-        // WSSI GetPositionSeconds hook - fixes the music player UI timer for
-        // custom tracks (it stays at 0:00 because our WSSI never gets a real
-        // playingId stored at +0x32C; we override using g_lastCustomPlayingId)
-        if (g_wssiGetPosFn && LooksLikeFunctionPrologue((void*)g_wssiGetPosFn)) {
-            void* tr = InstallHookMH((void*)g_wssiGetPosFn, (void*)Hook_WSSIGetPos, "WSSI GetPos");
-            if (tr) g_origWSSIGetPos = (WSSIGetPosFn)tr;
-        }
-
-    } else {
-        Log("[MUSICMOD] skipping WSSI/vtable/music-ptr hooks (no game base)\n");
-    }
 
     // --- Strategy: hook the streaming system ---
     // The UI only shows tracks registered with the streaming system.
@@ -6694,7 +5747,6 @@ resolve_wwise:
     HookSpec extras[] = {
         // ExecActionOnEvt hook DISABLED - crashed game; function may be too short
         // for MinHook to safely instrument. Re-enable after Binja inspection.
-        // { "ExecActionOnEvt",  WWISE_EXECUTEACTIONONEVENT_ID_MANGLED, (void*)Hook_ExecActionOnEvent, (void**)&g_origExecActionOnEvent },
         { "PostTriggerID",    WWISE_POSTTRIGGER_ID_MANGLED, (void*)Hook_PostTriggerId,    (void**)&g_origPostTriggerId },
         { "PostTriggerA",     WWISE_POSTTRIGGER_A_MANGLED,  (void*)Hook_PostTriggerNameA, (void**)&g_origPostTriggerNameA },
         { "PostTriggerW",     WWISE_POSTTRIGGER_W_MANGLED,  (void*)Hook_PostTriggerNameW, (void**)&g_origPostTriggerNameW },
@@ -6750,7 +5802,6 @@ resolve_wwise:
 
     if (g_gameBase) {
         ResolveGameAddresses();
-        g_musicCallbackAddr = g_gameBase + 0x26B5080;
         Log("[MUSICMOD] (deferred) WSSI resolved: factoryA=%p factoryB=%p play=%p vtable=%p musicSysPtr=%p\n",
             (void*)g_wssiFactoryA, (void*)g_wssiFactoryB, (void*)g_wssiPlayFn,
             (void*)g_wssiVtable, (void*)g_musicSystemPtr);
@@ -6795,7 +5846,6 @@ typedef HANDLE (WINAPI *CreateThreadFn)(LPSECURITY_ATTRIBUTES, SIZE_T,
                                          LPTHREAD_START_ROUTINE, LPVOID,
                                          DWORD, LPDWORD);
 static CreateThreadFn g_origCreateThread = nullptr;
-static volatile LONG g_threadStackBumps = 0;
 
 static HANDLE WINAPI Hook_CreateThread(LPSECURITY_ATTRIBUTES sa,
                                         SIZE_T dwStackSize,
@@ -6812,7 +5862,6 @@ static HANDLE WINAPI Hook_CreateThread(LPSECURITY_ATTRIBUTES sa,
     if (dwStackSize == 0 && (flags & 0x10000) == 0) {
         useSize = 4 * 1024 * 1024;  // 4MB reserve
         useFlags = flags | 0x10000;
-        InterlockedIncrement(&g_threadStackBumps);
     }
     return g_origCreateThread(sa, useSize, start, param, useFlags, outId);
 }

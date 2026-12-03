@@ -257,12 +257,13 @@ static std::vector<ScMeta> ScLoadCache() {
         for (char* p = line; ; ) { col.push_back(p); char* t = strchr(p, '\t'); if (!t) break; *t = 0; p = t + 1; }
         if (col[0][0] == 'P' && col.size() >= 3) {
             size_t i = (size_t)atoi(col[1]);
+            if (i >= 4096) continue; // same bound as ScParseTracksEvent: a damaged cache must not size vectors
             if (titles.size() <= i) titles.resize(i + 1);
             titles[i] = col[2];
         } else if (col[0][0] == 'T' && col.size() >= 5) {
             ScMeta m; m.p = atoi(col[1]); m.durationMs = atof(col[2]); m.user = col[3]; m.title = col[4];
             if (col.size() >= 6) m.artwork = col[5];
-            if (m.p < 0) m.p = 0;
+            if (m.p < 0 || m.p >= 4096) continue;
             if ((int)counts.size() <= m.p) counts.resize(m.p + 1, 0);
             m.index = counts[m.p]++;
             v.push_back(std::move(m));
@@ -316,6 +317,36 @@ static bool ScWriteLine(const std::string& jsonLine) {
     return ok != 0;
 }
 
+static void ScHandleLine(const std::string& line) {
+    if (line.find("\"ev\":\"tracks\"") != std::string::npos) {
+        auto v = ScParseTracksEvent(line);
+        auto titles = ScParsePlaylistTitles(line);
+        Log("[SC] helper reported %zu tracks in %zu playlist(s)\n", v.size(), titles.size());
+        ScWriteStatus(ScStatusText(titles, v));
+        if (!v.empty()) {
+            std::lock_guard<std::mutex> lk(g_scMetaMx);
+            bool first = g_scMeta.empty();
+            auto keep = g_scPlaylistTitles;
+            g_scPlaylistTitles = titles;
+            ScSaveCache(v);                         // refreshed list is used on the next launch
+            if (first) g_scMeta = v; else { g_scPlaylistTitles = keep; g_scFresh = v; } // session keeps what it injected
+        }
+        g_scFetchDone = true;
+    } else if (line.find("\"ev\":\"error\"") != std::string::npos) {
+        Log("[SC] helper error: %s\n", line.c_str());
+        // other errors (one bad link, one blocked track) still end with a tracks event
+        if (line.find("webview2") != std::string::npos) {
+            ScWriteStatus("SoundCloud cannot play: Microsoft Edge WebView2 Runtime is missing. Get it from https://go.microsoft.com/fwlink/p/?LinkId=2124703");
+            g_scFetchDone = true;
+        }
+    } else if (line.find("\"ev\":\"progress\"") != std::string::npos) {
+        size_t at = ScFindKey(line, "pos", 0);
+        if (at != std::string::npos) g_scHelperPos = atoi(line.c_str() + at);
+    } else {
+        Log("[SC] helper: %s\n", line.c_str());
+    }
+}
+
 static void ScEventLoop() {
     std::string acc;
     char buf[8192];
@@ -333,31 +364,7 @@ static void ScEventLoop() {
         while ((nl = acc.find('\n')) != std::string::npos) {
             std::string line = acc.substr(0, nl); acc.erase(0, nl + 1);
             while (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.find("\"ev\":\"tracks\"") != std::string::npos) {
-                auto v = ScParseTracksEvent(line);
-                auto titles = ScParsePlaylistTitles(line);
-                Log("[SC] helper reported %zu tracks in %zu playlist(s)\n", v.size(), titles.size());
-                ScWriteStatus(ScStatusText(titles, v));
-                if (!v.empty()) {
-                    std::lock_guard<std::mutex> lk(g_scMetaMx);
-                    bool first = g_scMeta.empty();
-                    auto keep = g_scPlaylistTitles;
-                    g_scPlaylistTitles = titles;
-                    ScSaveCache(v);                         // refreshed list is used on the next launch
-                    if (first) g_scMeta = v; else { g_scPlaylistTitles = keep; g_scFresh = v; } // session keeps what it injected
-                }
-                g_scFetchDone = true;
-            } else if (line.find("\"ev\":\"error\"") != std::string::npos) {
-                Log("[SC] helper error: %s\n", line.c_str());
-                if (line.find("webview2") != std::string::npos)
-                    ScWriteStatus("SoundCloud cannot play: Microsoft Edge WebView2 Runtime is missing. Get it from https://go.microsoft.com/fwlink/p/?LinkId=2124703");
-                g_scFetchDone = true;
-            } else if (line.find("\"ev\":\"progress\"") != std::string::npos) {
-                size_t at = ScFindKey(line, "pos", 0);
-                if (at != std::string::npos) g_scHelperPos = atoi(line.c_str() + at);
-            } else {
-                Log("[SC] helper: %s\n", line.c_str());
-            }
+            ScHandleLine(line);
         }
     }
     CloseHandle(ov.hEvent);
@@ -436,9 +443,14 @@ static void ScPause() {
     Log("[SC] pause\n");
 }
 static void ScResume() {
-    if (!g_scConnected || g_scPlaying.exchange(true)) return;
+    if (!g_scConnected || g_scCurrentIndex < 0 || g_scPlaying.exchange(true)) return;
     ScWriteLine("{\"cmd\":\"resume\"}");
     Log("[SC] resume\n");
+}
+// A local sd_music track replaced the SoundCloud one. Its voice also advances, so the monitor must stop following.
+static void ScStop() {
+    g_scCurrentIndex = -1;
+    ScPause();
 }
 
 // Follow the silent Wwise voice: position advancing -> helper plays, stalled/gone -> helper paused.

@@ -84,6 +84,11 @@ int main() {
     fclose(oldCache);
     auto oldBack = ScLoadCache();
     CHECK(oldBack.size() == 1 && oldBack[0].title == "Old track" && oldBack[0].artwork.empty());
+    FILE* badCache = fopen(ScCachePath().c_str(), "wb");
+    fprintf(badCache, "%s\nP\t-1\tx\nT\t2147483647\t1\tu\tt\nT\t0\t123\tArtist\tGood\n", ScJoinUrls().c_str());
+    fclose(badCache);
+    auto badBack = ScLoadCache();                  // damaged rows are skipped, not sized into vectors
+    CHECK(badBack.size() == 1 && badBack[0].title == "Good");
     g_scUrls = { "https://soundcloud.com/other" };
     CHECK(ScLoadCache().empty()); // different playlists: cache ignored
 
@@ -157,6 +162,22 @@ int main() {
     g_scFresh[2].artwork = "https://i1.sndcdn.com/new.jpg";
     CHECK(ScCurrentArtwork(0, 1, "cached") == "https://i1.sndcdn.com/new.jpg");
     CHECK(ScCurrentArtwork(0, 5, "cached") == "cached");
+
+    // a local sd_music track after a SoundCloud one: SoundCloud stops and the monitor may not resume it
+    g_scConnected = true; g_scCurrentIndex = 3; g_scPlaying = true;
+    ScStop();
+    CHECK(g_scCurrentIndex == -1 && !g_scPlaying);
+    ScResume();
+    CHECK(!g_scPlaying);
+    g_scConnected = false;
+
+    // first launch waits for the track list: one bad link must not end the wait, a missing WebView2 must
+    g_scFetchDone = false;
+    ScHandleLine(R"({"ev":"error","msg":"could not load playlist 0"})");
+    ScHandleLine(R"({"ev":"error","msg":"widget error"})");
+    CHECK(!g_scFetchDone);
+    ScHandleLine(R"({"ev":"error","msg":"webview2 init failed"})");
+    CHECK(g_scFetchDone);
 
     printf("sc_bridge_test OK\n");
     return 0;
