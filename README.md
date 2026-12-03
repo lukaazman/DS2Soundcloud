@@ -2,6 +2,8 @@
 
 Adds SoundCloud playlists, profiles and tracks to the Death Stranding 2 music player, next to the OG soundtrack. Audio streams through SoundCloud's official player. Nothing is downloaded.
 
+Download: [Nexus Mods](https://www.nexusmods.com/deathstranding2onthebeach/mods/117) or [GitHub Releases](https://github.com/lukaazman/DS2Soundcloud/releases).
+
 Based on [plyrthn's SD Card mod](https://github.com/plyrthn/ds2_sd_card_music_player) (MIT), so audio files in `sd_music\` still work.
 
 ## Requirements
